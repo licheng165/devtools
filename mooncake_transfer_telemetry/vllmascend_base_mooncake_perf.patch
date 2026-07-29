@@ -1,0 +1,1571 @@
+diff --git a/tests/ut/kv_connector/test_mooncake_transfer_telemetry.py b/tests/ut/kv_connector/test_mooncake_transfer_telemetry.py
+new file mode 100644
+index 000000000..fed71337b
+--- /dev/null
++++ b/tests/ut/kv_connector/test_mooncake_transfer_telemetry.py
+@@ -0,0 +1,467 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Unit tests for mooncake_transfer_telemetry helper.
++
++These tests are CPU-only and do not require NPU hardware.
++"""
++
++import json
++import logging
++import os
++import unittest
++from unittest.mock import patch
++
++from vllm_ascend.distributed.kv_transfer.utils import mooncake_transfer_telemetry as mc
++
++
++def _capture_log_records():
++    """Capture log records emitted to the telemetry helper logger."""
++    records: list[logging.LogRecord] = []
++
++    class _Handler(logging.Handler):
++        def emit(self, record):
++            records.append(record)
++
++    handler = _Handler(level=logging.INFO)
++    logger = logging.getLogger(mc.__name__)
++    logger.addHandler(handler)
++    logger.setLevel(logging.INFO)
++    return records, handler
++
++
++def _extract_metric_json(record: logging.LogRecord) -> dict | None:
++    msg = record.getMessage()
++    prefix = mc.LOG_PREFIX + " "
++    if not msg.startswith(prefix):
++        return None
++    return json.loads(msg[len(prefix) :])
++
++
++class TestSafeSummarizeStoreInput(unittest.TestCase):
++    def test_valid_input(self):
++        summary = mc.safe_summarize_store_input(
++            keys=["a", "b"],
++            addrs=[[1], [2]],
++            sizes=[[100, 200], [300]],
++        )
++        self.assertTrue(summary["input_shape_valid"])
++        self.assertEqual(summary["object_count"], 2)
++        self.assertEqual(summary["slice_count"], 3)
++        self.assertEqual(summary["per_object_bytes"], [300, 300])
++        self.assertEqual(summary["total_bytes"], 600)
++
++    def test_mismatched_lengths(self):
++        summary = mc.safe_summarize_store_input(
++            keys=["a", "b"],
++            addrs=[[1]],
++            sizes=[[100]],
++        )
++        self.assertFalse(summary["input_shape_valid"])
++        self.assertIsNone(summary["total_bytes"])
++
++    def test_empty_keys(self):
++        summary = mc.safe_summarize_store_input(keys=[], addrs=[], sizes=[])
++        self.assertTrue(summary["input_shape_valid"])
++        self.assertEqual(summary["object_count"], 0)
++        self.assertEqual(summary["total_bytes"], 0)
++
++    def test_zero_key_zero_slices(self):
++        summary = mc.safe_summarize_store_input(keys=[], addrs=[], sizes=[])
++        self.assertEqual(summary["slice_count"], 0)
++
++    def test_nested_sizes_with_non_numbers(self):
++        summary = mc.safe_summarize_store_input(
++            keys=["a"],
++            addrs=[[1]],
++            sizes=[["bad"]],  # type: ignore[list-item]
++        )
++        self.assertFalse(summary["input_shape_valid"])
++        self.assertIsNone(summary["total_bytes"])
++
++
++class TestP2PReadPayload(unittest.TestCase):
++    def test_success(self):
++        payload = mc.build_p2p_read_metric_payload(
++            start_perf_ns=1000,
++            end_perf_ns=2000,
++            start_wall_time_ns=5000,
++            end_wall_time_ns=6000,
++            attempted_bytes=1024,
++            completed_bytes=1024,
++            attempted_items=4,
++            completed_items=4,
++            outcome="success",
++            return_code=0,
++            exception_type=None,
++            request_id="d-req",
++            remote_request_id="p-req",
++            local_engine_id="d-eng",
++            peer_engine_id="p-eng",
++            remote_host="10.0.0.1",
++            session_id="10.0.0.1:1234",
++            same_host=False,
++            num_blocks=8,
++            num_groups=4,
++            tp_rank=3,
++            dp_rank_global=0,
++            dp_rank_local=0,
++            kv_role="kv_consumer",
++            pull_offset=0,
++            local_memory_type="npu",
++            network_type="npu_side",
++            network_type_source="connector_inference",
++        )
++        self.assertEqual(payload["outcome"], "success")
++        self.assertEqual(payload["duration_ns"], 1000)
++        self.assertEqual(payload["completed_bytes"], 1024)
++        self.assertEqual(payload["attempted_bytes"], 1024)
++        self.assertEqual(payload["return_code_counts"], {"0": 1})
++        self.assertEqual(payload["network_type"], "npu_side")
++
++    def test_failure_null_bytes(self):
++        payload = mc.build_p2p_read_metric_payload(
++            start_perf_ns=1000,
++            end_perf_ns=2000,
++            start_wall_time_ns=5000,
++            end_wall_time_ns=6000,
++            attempted_bytes=1024,
++            completed_bytes=None,
++            attempted_items=4,
++            completed_items=None,
++            outcome="error",
++            return_code=-1,
++            exception_type="RuntimeError",
++            request_id="d-req",
++            remote_request_id="p-req",
++            local_engine_id="d-eng",
++            peer_engine_id="p-eng",
++            remote_host="10.0.0.1",
++            session_id="10.0.0.1:1234",
++            same_host=False,
++            num_blocks=8,
++            num_groups=4,
++            tp_rank=3,
++            dp_rank_global=0,
++            dp_rank_local=0,
++            kv_role="kv_consumer",
++            pull_offset=0,
++            local_memory_type="npu",
++            network_type="npu_side",
++            network_type_source="connector_inference",
++        )
++        self.assertEqual(payload["outcome"], "error")
++        self.assertIsNone(payload["completed_bytes"])
++        self.assertIsNone(payload["completed_items"])
++        self.assertEqual(payload["return_code_counts"], {"-1": 1})
++
++
++class TestStorePutPayload(unittest.TestCase):
++    def _summary(self):
++        return mc.safe_summarize_store_input(
++            keys=["a", "b", "c", "d"],
++            addrs=[[1], [2], [3], [4]],
++            sizes=[[32], [32], [32], [32]],
++        )
++
++    def test_all_success(self):
++        payload = mc.build_store_put_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            input_summary=self._summary(),
++            result=[0, 0, 0, 0],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "success")
++        self.assertEqual(payload["success_count"], 4)
++        self.assertEqual(payload["failure_count"], 0)
++        self.assertEqual(payload["completed_bytes"], 128)
++        self.assertEqual(payload["attempted_bytes"], 128)
++
++    def test_partial(self):
++        payload = mc.build_store_put_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            input_summary=self._summary(),
++            result=[0, -704, 0, -800],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "partial")
++        self.assertEqual(payload["success_count"], 2)
++        self.assertEqual(payload["failure_count"], 2)
++        self.assertEqual(payload["completed_bytes"], 64)
++        self.assertIn("-704", payload["return_code_counts"])
++        self.assertIn("-800", payload["return_code_counts"])
++
++    def test_all_fail(self):
++        payload = mc.build_store_put_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            input_summary=self._summary(),
++            result=[-600, -600, -600, -600],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "error")
++        self.assertEqual(payload["completed_bytes"], 0)
++
++    def test_exception(self):
++        payload = mc.build_store_put_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            input_summary=self._summary(),
++            result=None,
++            exception_type="RuntimeError",
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "error")
++        self.assertIsNone(payload["completed_bytes"])
++        self.assertIsNone(payload["completed_items"])
++
++    def test_zero_key_zero_result_noop(self):
++        summary = mc.safe_summarize_store_input(keys=[], addrs=[], sizes=[])
++        payload = mc.build_store_put_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            input_summary=summary,
++            result=[],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "success")
++        self.assertEqual(payload["completed_bytes"], 0)
++
++    def test_nonempty_keys_empty_result(self):
++        summary = mc.safe_summarize_store_input(keys=["a"], addrs=[[1]], sizes=[[32]])
++        payload = mc.build_store_put_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            input_summary=summary,
++            result=[],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "error")
++        self.assertTrue(payload["invalid_result"])
++
++
++class TestStoreGetPayload(unittest.TestCase):
++    def test_success_uses_return_values(self):
++        summary = mc.safe_summarize_store_input(
++            keys=["a", "b"],
++            addrs=[[1], [2]],
++            sizes=[[64], [64]],
++        )
++        payload = mc.build_store_get_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            input_summary=summary,
++            result=[48, 32],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "success")
++        # GET attempted_bytes must be null, not buffer capacity
++        self.assertIsNone(payload["attempted_bytes"])
++        self.assertEqual(payload["buffer_capacity_bytes"], 128)
++        self.assertEqual(payload["completed_bytes"], 80)
++
++    def test_partial(self):
++        summary = mc.safe_summarize_store_input(
++            keys=["a", "b"],
++            addrs=[[1], [2]],
++            sizes=[[64], [64]],
++        )
++        payload = mc.build_store_get_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            input_summary=summary,
++            result=[48, -704],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "partial")
++        self.assertEqual(payload["completed_bytes"], 48)
++        self.assertIn("-704", payload["return_code_counts"])
++
++
++class TestStoreExistsPayload(unittest.TestCase):
++    def test_hit_miss_error(self):
++        payload = mc.build_store_exists_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            keys=["a", "b", "c"],
++            result=[1, 0, -900],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "partial")
++        self.assertEqual(payload["hit_count"], 1)
++        self.assertEqual(payload["miss_count"], 1)
++        self.assertEqual(payload["error_count"], 1)
++        self.assertEqual(payload["attempted_bytes"], 0)
++        self.assertEqual(payload["completed_bytes"], 0)
++        self.assertEqual(payload["phase"], "control_plane")
++
++    def test_all_success(self):
++        payload = mc.build_store_exists_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            keys=["a", "b"],
++            result=[1, 0],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "success")
++
++    def test_zero_key_zero_result_noop(self):
++        payload = mc.build_store_exists_metric_payload(
++            start_perf_ns=100,
++            end_perf_ns=200,
++            start_wall_time_ns=500,
++            end_wall_time_ns=600,
++            keys=[],
++            result=[],
++            exception_type=None,
++            configured_protocol="ascend",
++            fabric_mem_enabled=False,
++            tp_rank=0,
++            dp_rank_global=0,
++            dp_rank_local=0,
++        )
++        self.assertEqual(payload["outcome"], "success")
++
++
++class TestEmitDisabled(unittest.TestCase):
++    def test_disabled_no_log(self):
++        records, handler = _capture_log_records()
++        try:
++            with patch.object(mc.envs, "VLLM_ASCEND_MOONCAKE_TRANSFER_METRICS", False):
++                mc.emit_mooncake_transfer_metric({"event": "api_call_end"})
++            metric_records = [r for r in records if mc.LOG_PREFIX in r.getMessage()]
++            self.assertEqual(len(metric_records), 0)
++        finally:
++            mc.logger.removeHandler(handler)
++
++
++class TestEmitEnabled(unittest.TestCase):
++    def setUp(self):
++        os.environ["VLLM_ASCEND_MOONCAKE_TRANSFER_METRICS"] = "1"
++
++    def tearDown(self):
++        os.environ.pop("VLLM_ASCEND_MOONCAKE_TRANSFER_METRICS", None)
++
++    def test_emits_valid_json(self):
++        records, handler = _capture_log_records()
++        try:
++            payload = mc.build_publish_ready_payload(
++                end_wall_time_ns=999,
++                remote_request_id="p-req",
++                local_engine_id="p-eng",
++                num_blocks=10,
++                kv_role="kv_producer",
++                tp_rank=0,
++                dp_rank_global=0,
++                dp_rank_local=0,
++            )
++            mc.emit_mooncake_transfer_metric(payload)
++            metric_records = [r for r in records if mc.LOG_PREFIX in r.getMessage()]
++            self.assertEqual(len(metric_records), 1)
++            data = _extract_metric_json(metric_records[0])
++            self.assertIsNotNone(data)
++            self.assertEqual(data["schema"], "mooncake_transfer.v1")
++            self.assertEqual(data["event"], "publish_ready")
++            self.assertEqual(data["remote_request_id"], "p-req")
++            self.assertIn("pid", data)
++            self.assertIn("thread_id", data)
++        finally:
++            mc.logger.removeHandler(handler)
++
++    def test_helper_swallows_errors(self):
++        records, handler = _capture_log_records()
++        try:
++            with patch("builtins.json.dumps", side_effect=ValueError("boom")):
++                mc.emit_mooncake_transfer_metric({"event": "api_call_end"})
++            # Must not raise; debug log is acceptable
++        finally:
++            mc.logger.removeHandler(handler)
++
++
++class TestClassifyNetworkType(unittest.TestCase):
++    def test_npu(self):
++        net, src = mc.classify_p2p_network_type("npu")
++        self.assertEqual(net, "npu_side")
++        self.assertEqual(src, "connector_inference")
++
++    def test_cuda(self):
++        net, src = mc.classify_p2p_network_type("cuda")
++        self.assertEqual(net, "npu_side")
++
++    def test_cpu(self):
++        net, src = mc.classify_p2p_network_type("cpu")
++        self.assertEqual(net, "unknown")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
+index 95d05fdc8..fcea79734 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
+@@ -48,6 +48,7 @@ from vllm.v1.request import RequestStatus
+ 
+ from vllm_ascend import envs as ascend_envs
+ from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
++from vllm_ascend.distributed.kv_transfer.utils import mooncake_transfer_telemetry as mc_telemetry
+ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+ from vllm_ascend.distributed.kv_transfer.utils.utils import get_transfer_timeout_value
+ from vllm_ascend.utils import enable_custom_op, is_vl_model
+@@ -315,6 +316,10 @@ class KVCacheRecvingThread(threading.Thread):
+         vllm_config: VllmConfig,
+         kv_caches: dict[str, Any],
+         prefill_pp_layer_partition: str | None = None,
++        dp_rank_global: int | None = None,
++        dp_rank_local: int | None = None,
++        kv_role: str | None = None,
++        local_memory_type: str = "",
+     ):
+         super().__init__(daemon=True, name="KVCacheRecvingThread")
+         self.tp_rank = tp_rank
+@@ -369,6 +374,15 @@ class KVCacheRecvingThread(threading.Thread):
+                 self.num_kv_heads = max(self.model_config.hf_text_config.num_key_value_heads // self.tp_size, 1)
+         self.proc_not_transfer_request: dict[str, bool] = {}
+ 
++        # Mooncake transfer telemetry. The switch is cached once so the
++        # disabled path performs no clock reads or JSON on the hot path.
++        self._mc_metrics_enabled = mc_telemetry.is_enabled()
++        self._dp_rank_global = dp_rank_global
++        self._dp_rank_local = dp_rank_local
++        self._kv_role = kv_role
++        self._local_memory_type = local_memory_type
++        self._local_host = get_ip()
++
+     def add_request(
+         self,
+         request_id: str,
+@@ -543,10 +557,47 @@ class KVCacheRecvingThread(threading.Thread):
+                 dst_list.append(dst)
+                 length_list.append(length)
+ 
+-        ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+-        if ret < 0:
+-            logger.error("Mooncake transfer failed for request %s", req_meta["remote_request_id"])
+-            raise RuntimeError(f"Mooncake transfer failed, ret: {ret}")
++        mc_enabled = self._mc_metrics_enabled
++        request_id = req_meta.get("request_id")
++        _mc_start_wall = _mc_start_perf = 0
++        if mc_enabled:
++            _mc_start_wall = mc_telemetry.now_wall_ns()
++            _mc_start_perf = mc_telemetry.now_perf_ns()
++        ret = None
++        _mc_exception_type: str | None = None
++        try:
++            ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
++            if ret < 0:
++                logger.error("Mooncake transfer failed for request %s", req_meta["remote_request_id"])
++                raise RuntimeError(f"Mooncake transfer failed, ret: {ret}")
++        except Exception as exc:
++            _mc_exception_type = type(exc).__name__
++            raise
++        finally:
++            if mc_enabled:
++                _mc_end_perf = mc_telemetry.now_perf_ns()
++                _mc_end_wall = mc_telemetry.now_wall_ns()
++                try:
++                    self._emit_p2p_read_metric(
++                        start_perf_ns=_mc_start_perf,
++                        end_perf_ns=_mc_end_perf,
++                        start_wall_time_ns=_mc_start_wall,
++                        end_wall_time_ns=_mc_end_wall,
++                        length_list=length_list,
++                        ret=ret,
++                        exception_type=_mc_exception_type,
++                        request_id=request_id,
++                        remote_request_id=remote_request_id,
++                        remote_engine_id=remote_engine_id,
++                        remote_host=remote_host,
++                        session_id=session_id,
++                        num_blocks=num_blocks,
++                        num_transfer_groups=num_transfer_groups,
++                        global_offset=global_offset,
++                        tp_num_need_pulls=tp_num_need_pulls,
++                    )
++                except Exception:
++                    logger.debug("Failed to build Mooncake P2P metric", exc_info=True)
+ 
+         req_end_time = time.perf_counter()
+         req_transfer_elapsed = (req_end_time - req_start_time) * 1000
+@@ -666,6 +717,73 @@ class KVCacheRecvingThread(threading.Thread):
+         # Clean up buffers
+         del k_buffer, v_buffer
+ 
++    def _emit_p2p_read_metric(
++        self,
++        *,
++        start_perf_ns: int,
++        end_perf_ns: int,
++        start_wall_time_ns: int,
++        end_wall_time_ns: int,
++        length_list: list[int],
++        ret: int | None,
++        exception_type: str | None,
++        request_id: str | None,
++        remote_request_id: str,
++        remote_engine_id: str,
++        remote_host: str,
++        session_id: str,
++        num_blocks: int,
++        num_transfer_groups: int,
++        global_offset: int,
++        tp_num_need_pulls: int,
++    ) -> None:
++        attempted_bytes = sum(length_list)
++        attempted_items = len(length_list)
++        if exception_type is None and ret is not None and ret >= 0:
++            outcome = "success"
++            completed_bytes: int | None = attempted_bytes
++            completed_items: int | None = attempted_items
++            return_code: int | None = ret
++        else:
++            outcome = "error"
++            completed_bytes = None
++            completed_items = None
++            return_code = ret if ret is not None else None
++        local_memory_type = self._local_memory_type or "unknown"
++        network_type, network_type_source = mc_telemetry.classify_p2p_network_type(local_memory_type)
++        same_host = self._local_host == remote_host
++        payload = mc_telemetry.build_p2p_read_metric_payload(
++            start_perf_ns=start_perf_ns,
++            end_perf_ns=end_perf_ns,
++            start_wall_time_ns=start_wall_time_ns,
++            end_wall_time_ns=end_wall_time_ns,
++            attempted_bytes=attempted_bytes,
++            completed_bytes=completed_bytes,
++            attempted_items=attempted_items,
++            completed_items=completed_items,
++            outcome=outcome,
++            return_code=return_code,
++            exception_type=exception_type,
++            request_id=request_id,
++            remote_request_id=remote_request_id,
++            local_engine_id=self.local_engine_id,
++            peer_engine_id=remote_engine_id,
++            remote_host=remote_host,
++            session_id=session_id,
++            same_host=same_host,
++            num_blocks=num_blocks,
++            num_groups=num_transfer_groups,
++            tp_rank=self.tp_rank,
++            dp_rank_global=self._dp_rank_global,
++            dp_rank_local=self._dp_rank_local,
++            kv_role=self._kv_role,
++            pull_offset=global_offset,
++            local_memory_type=local_memory_type,
++            network_type=network_type,
++            network_type_source=network_type_source,
++        )
++        mc_telemetry.emit_mooncake_transfer_metric(payload)
++
+     def _cat_kv_cache(
+         self, k_cache_layer, v_cache_layer, k_buffer, v_buffer, tp_num_need_pulls, num_blocks, num_tokens, slot_mapping
+     ):
+@@ -946,6 +1064,14 @@ class MooncakeConnectorScheduler:
+         # master-slave meta information for cross-nodes
+         self.multi_nodes_meta_mapping: dict[str, dict[str, Any]] = {}
+ 
++        # Mooncake transfer telemetry. Cached once at init so the disabled
++        # path performs no clock reads or JSON on the hot path.
++        self._mc_metrics_enabled = mc_telemetry.is_enabled()
++        self._dp_rank_global = vllm_config.parallel_config.data_parallel_rank
++        self._dp_rank_local = vllm_config.parallel_config.data_parallel_rank_local
++        self._tp_rank = vllm_config.parallel_config.tensor_parallel_size - 1
++        self._kv_role = vllm_config.kv_transfer_config.kv_role
++
+     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+         """
+         For remote prefill, pull all prompt blocks from remote
+@@ -1060,6 +1186,23 @@ class MooncakeConnectorScheduler:
+ 
+         num_prompt_blocks = math.ceil(len(request.prompt_token_ids) / self.block_size)
+ 
++        if self._mc_metrics_enabled:
++            try:
++                end_wall = mc_telemetry.now_wall_ns()
++                payload = mc_telemetry.build_publish_ready_payload(
++                    end_wall_time_ns=end_wall,
++                    remote_request_id=request.request_id,
++                    local_engine_id=self.engine_id,
++                    num_blocks=num_prompt_blocks,
++                    kv_role=self._kv_role,
++                    tp_rank=self._tp_rank,
++                    dp_rank_global=self._dp_rank_global,
++                    dp_rank_local=self._dp_rank_local,
++                )
++                mc_telemetry.emit_mooncake_transfer_metric(payload)
++            except Exception:
++                logger.debug("Failed to build Mooncake publish_ready metric", exc_info=True)
++
+         return delay_free_blocks, dict(
+             do_remote_prefill=True,
+             do_remote_decode=False,
+@@ -1223,6 +1366,7 @@ class MooncakeConnectorWorker:
+         ptrs = []
+         lengths = []
+         length = len(self.block_len)
++        local_memory_type = ""
+         for cache_or_caches in kv_caches.values():
+             # Normalize to always be a list of caches
+             for i, cache in enumerate(cache_or_caches, 0):
+@@ -1231,7 +1375,10 @@ class MooncakeConnectorWorker:
+                 kv_caches_base_addr.append(base_addr)
+                 ptrs.append(base_addr)
+                 lengths.append(region_len)
++                if not local_memory_type and hasattr(cache, "device"):
++                    local_memory_type = str(cache.device.type)
+         global_te.register_buffer(ptrs, lengths)
++        self._local_memory_type = local_memory_type
+         # After KV Caches registered, start the sending or receiving thread.
+         metadata = MooncakeAgentMetadata(
+             engine_id=self.engine_id,
+@@ -1272,6 +1419,10 @@ class MooncakeConnectorWorker:
+                 self.vllm_config,
+                 self.kv_caches,
+                 self._prefill_pp_layer_partition,
++                dp_rank_global=self.vllm_config.parallel_config.data_parallel_rank,
++                dp_rank_local=self.dp_rank,
++                kv_role=self.kv_role,
++                local_memory_type=self._local_memory_type,
+             )
+             self.kv_recv_thread.start()
+ 
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+index 078590f6c..6e35bf7f1 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+@@ -2,6 +2,7 @@
+ import json
+ import os
+ from dataclasses import dataclass
++from typing import Any
+ 
+ import regex as re
+ import torch
+@@ -12,6 +13,7 @@ from vllm.logger import logger
+ from vllm.utils.network_utils import get_ip
+ 
+ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.backend import Backend
++from vllm_ascend.distributed.kv_transfer.utils import mooncake_transfer_telemetry as mc_telemetry
+ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+ 
+ DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
+@@ -66,6 +68,17 @@ class MooncakeBackend(Backend):
+             logger.error(msg)
+             raise RuntimeError(msg)
+ 
++        self._mc_metrics_enabled = mc_telemetry.is_enabled()
++        self._mc_tp_rank: int | None = None
++        self._mc_dp_rank_global: int | None = getattr(parallel_config, "data_parallel_rank", None)
++        self._mc_dp_rank_local: int | None = getattr(parallel_config, "data_parallel_rank_local", None)
++        try:
++            from vllm.distributed import get_tensor_model_parallel_rank
++
++            self._mc_tp_rank = get_tensor_model_parallel_rank()
++        except Exception:
++            self._mc_tp_rank = None
++
+     def set_device(self):
+         device = torch.device(f"npu:{self.rank}")
+         torch.npu.set_device(device)
+@@ -74,26 +87,126 @@ class MooncakeBackend(Backend):
+         if os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") != "1":
+             global_te.register_buffer(ptrs, lengths)
+ 
++    def _mc_fabric_enabled(self) -> bool:
++        return os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
++
++    def _mc_store_common_kwargs(self) -> dict[str, Any]:
++        return dict(
++            configured_protocol=self.config.protocol,
++            fabric_mem_enabled=self._mc_fabric_enabled(),
++            tp_rank=self._mc_tp_rank,
++            dp_rank_global=self._mc_dp_rank_global,
++            dp_rank_local=self._mc_dp_rank_local,
++        )
++
+     def exists(self, keys: list[str]) -> list[int]:
+-        return self.store.batch_is_exist(keys)
++        enabled = self._mc_metrics_enabled
++        _start_wall = _start_perf = 0
++        if enabled:
++            _start_wall = mc_telemetry.now_wall_ns()
++            _start_perf = mc_telemetry.now_perf_ns()
++        result: list[int] | None = None
++        _exc_type: str | None = None
++        try:
++            result = self.store.batch_is_exist(keys)
++        except Exception as e:
++            _exc_type = type(e).__name__
++            raise
++        finally:
++            if enabled:
++                try:
++                    _end_perf = mc_telemetry.now_perf_ns()
++                    _end_wall = mc_telemetry.now_wall_ns()
++                    payload = mc_telemetry.build_store_exists_metric_payload(
++                        start_perf_ns=_start_perf,
++                        end_perf_ns=_end_perf,
++                        start_wall_time_ns=_start_wall,
++                        end_wall_time_ns=_end_wall,
++                        keys=keys,
++                        result=result if _exc_type is None else None,
++                        exception_type=_exc_type,
++                        **self._mc_store_common_kwargs(),
++                    )
++                    mc_telemetry.emit_mooncake_transfer_metric(payload)
++                except Exception:
++                    logger.debug("Failed to build Mooncake EXISTS metric", exc_info=True)
++        return result  # type: ignore[return-value]
+ 
+     def put(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
++        enabled = self._mc_metrics_enabled
++        _start_wall = _start_perf = 0
++        input_summary = None
++        if enabled:
++            input_summary = mc_telemetry.safe_summarize_store_input(keys, addrs, sizes)
++            _start_wall = mc_telemetry.now_wall_ns()
++            _start_perf = mc_telemetry.now_perf_ns()
++        result: list[int] | None = None
++        _exc_type: str | None = None
+         try:
+             res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes)
++            result = list(res) if res is not None else None
+             for value in res:
+                 if value < 0:
+                     logger.error(f"Failed to put key {keys},res:{res}")
+         except Exception as e:
++            _exc_type = type(e).__name__
+             logger.error(f"Failed to put key {keys},error:{e}")
++        finally:
++            if enabled:
++                try:
++                    _end_perf = mc_telemetry.now_perf_ns()
++                    _end_wall = mc_telemetry.now_wall_ns()
++                    payload = mc_telemetry.build_store_put_metric_payload(
++                        start_perf_ns=_start_perf,
++                        end_perf_ns=_end_perf,
++                        start_wall_time_ns=_start_wall,
++                        end_wall_time_ns=_end_wall,
++                        input_summary=input_summary,
++                        result=result,
++                        exception_type=_exc_type,
++                        **self._mc_store_common_kwargs(),
++                    )
++                    mc_telemetry.emit_mooncake_transfer_metric(payload)
++                except Exception:
++                    logger.debug("Failed to build Mooncake PUT metric", exc_info=True)
+ 
+     def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
++        enabled = self._mc_metrics_enabled
++        _start_wall = _start_perf = 0
++        input_summary = None
++        if enabled:
++            input_summary = mc_telemetry.safe_summarize_store_input(keys, addrs, sizes)
++            _start_wall = mc_telemetry.now_wall_ns()
++            _start_perf = mc_telemetry.now_perf_ns()
++        result: list[int] | None = None
++        _exc_type: str | None = None
+         try:
+             res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
++            result = list(res) if res is not None else None
+             for value in res:
+                 if value < 0:
+                     logger.error(f"Failed to get key {keys}, res:{res}")
+         except Exception as e:
++            _exc_type = type(e).__name__
+             logger.error(f"Failed to get key {keys}, error:{e}")
++        finally:
++            if enabled:
++                try:
++                    _end_perf = mc_telemetry.now_perf_ns()
++                    _end_wall = mc_telemetry.now_wall_ns()
++                    payload = mc_telemetry.build_store_get_metric_payload(
++                        start_perf_ns=_start_perf,
++                        end_perf_ns=_end_perf,
++                        start_wall_time_ns=_start_wall,
++                        end_wall_time_ns=_end_wall,
++                        input_summary=input_summary,
++                        result=result,
++                        exception_type=_exc_type,
++                        **self._mc_store_common_kwargs(),
++                    )
++                    mc_telemetry.emit_mooncake_transfer_metric(payload)
++                except Exception:
++                    logger.debug("Failed to build Mooncake GET metric", exc_info=True)
+ 
+ 
+ @dataclass
+diff --git a/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_telemetry.py b/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_telemetry.py
+new file mode 100644
+index 000000000..949dddcd5
+--- /dev/null
++++ b/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_telemetry.py
+@@ -0,0 +1,675 @@
++#
++# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
++# This file is a part of the vllm-ascend project.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++"""Structured Mooncake transfer telemetry helper.
++
++See ``Mooncake分布式传输性能打点详细设计.md`` for the event schema and the
++invariants enforced here.
++
++Design invariants
++-----------------
++1. The helper is *stateless*: it never keeps counters, histograms or locks.
++2. It is best-effort: any failure inside it MUST NOT change the Mooncake
++   data-plane control flow or mask the original exception/result.
++3. Callers MUST cache the env switch at initialization time and gate all
++   timing/payload construction behind that cached flag, so the disabled
++   path performs no JSON, no clock reads and no byte sums. The check
++   inside ``emit_mooncake_transfer_metric`` is only a defensive guard.
++4. Each target Mooncake synchronous API call emits at most one
++   ``MOONCAKE_TRANSFER_METRIC`` line. No request ID, session, IP, key or
++   raw address is written into Prometheus labels (this module emits logs
++   only, never Prometheus metrics).
++5. Failed calls must write ``null`` for the bytes/items that cannot be
++   observed, never a fabricated ``0``.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import threading
++import time
++from typing import Any
++
++from vllm.logger import init_logger
++from vllm.utils.network_utils import get_ip
++
++from vllm_ascend import envs
++
++logger = init_logger(__name__)
++
++SCHEMA_VERSION = "mooncake_transfer.v1"
++LOG_PREFIX = "MOONCAKE_TRANSFER_METRIC"
++
++# Network-type annotation per the design's MVP rule. ``network_type_source``
++# must always accompany ``network_type`` so consumers know the confidence
++# level.
++NETWORK_TYPE_NPU_SIDE = "npu_side"
++NETWORK_TYPE_HOST_SIDE = "host_side"
++NETWORK_TYPE_UNKNOWN = "unknown"
++
++SOURCE_CONNECTOR_INFERENCE = "connector_inference"
++SOURCE_CONTROL_PLANE = "control_plane_semantics"
++SOURCE_NOT_EXPOSED = "not_exposed_by_python_api"
++
++
++def is_enabled() -> bool:
++    """Return the cached-by-caller switch. Read once at init time."""
++    return bool(envs.VLLM_ASCEND_MOONCAKE_TRANSFER_METRICS)
++
++
++def _local_host() -> str:
++    try:
++        return str(get_ip())
++    except Exception:
++        return ""
++
++
++def _make_event_id(
++    *,
++    event: str,
++    start_perf_ns: int | None,
++    end_wall_time_ns: int | None,
++    remote_request_id: str | None,
++    local_host: str,
++) -> str:
++    """Build the per-event dedup key.
++
++    ``api_call_end`` events use the monotonic start timestamp so they are
++    unique per actual API call; ``publish_ready`` events have no API call
++    and use the wall time + request id.
++    """
++    pid = os.getpid()
++    thread_id = threading.get_native_id()
++    if event == "publish_ready":
++        return f"{local_host}:{pid}:publish_ready:{remote_request_id}:{end_wall_time_ns}"
++    return f"{local_host}:{pid}:{thread_id}:{start_perf_ns}"
++
++
++def emit_mooncake_transfer_metric(payload: dict[str, Any]) -> None:
++    """Emit one structured Mooncake transfer metric line.
++
++    ``payload`` must already contain the event-specific fields. This helper
++    fills in the common process/thread/host fields and serializes the JSON.
++
++    Any exception is swallowed: telemetry must never change business
++    behavior. The env check here is a defensive guard only; callers gate
++    construction behind the cached switch.
++    """
++    if not envs.VLLM_ASCEND_MOONCAKE_TRANSFER_METRICS:
++        return
++    try:
++        local_host = _local_host()
++        full_payload: dict[str, Any] = {
++            "schema": SCHEMA_VERSION,
++            "pid": os.getpid(),
++            "thread": threading.current_thread().name,
++            "thread_id": threading.get_native_id(),
++            "local_host": local_host,
++            **payload,
++        }
++        if "event_id" not in full_payload:
++            full_payload["event_id"] = _make_event_id(
++                event=full_payload.get("event", "api_call_end"),
++                start_perf_ns=full_payload.get("start_perf_ns_ref"),
++                end_wall_time_ns=full_payload.get("end_wall_time_ns"),
++                remote_request_id=full_payload.get("remote_request_id"),
++                local_host=local_host,
++            )
++        full_payload.pop("start_perf_ns_ref", None)
++        logger.info(
++            "%s %s",
++            LOG_PREFIX,
++            json.dumps(full_payload, separators=(",", ":"), sort_keys=True),
++        )
++    except Exception:
++        logger.debug("Failed to emit Mooncake transfer metric", exc_info=True)
++
++
++def safe_summarize_store_input(
++    keys: list[str],
++    addrs: list[list[int]],
++    sizes: list[list[int]],
++) -> dict[str, Any]:
++    """Best-effort summary of a Store PUT/GET input batch.
++
++    Never raises: any malformed shape returns null fields so the original
++    Mooncake API is still called with the original arguments. The summary
++    only contains::
++
++        (
++            object_count,
++            slice_count,
++            per_object_bytes,
++            total_bytes,
++        )
++        input_shape_valid
++
++    For PUT ``total_bytes`` is the attempted payload; for GET it is the
++    destination buffer capacity (see the design doc for the distinction).
++    """
++    object_count: int | None = None
++    slice_count: int | None = None
++    per_object_bytes: list[int] | None = None
++    total_bytes: int | None = None
++    input_shape_valid = True
++    try:
++        object_count = len(keys)
++        if len(addrs) != object_count or len(sizes) != object_count:
++            input_shape_valid = False
++        else:
++            per_object_bytes = []
++            slice_count = 0
++            total_bytes = 0
++            for s in sizes:
++                if not isinstance(s, (list, tuple)):
++                    input_shape_valid = False
++                    per_object_bytes = None
++                    slice_count = None
++                    total_bytes = None
++                    break
++                slice_count += len(s)
++                obj_bytes = 0
++                ok = True
++                for v in s:
++                    if not isinstance(v, (int, float)) or isinstance(v, bool):
++                        ok = False
++                        break
++                    obj_bytes += int(v)
++                if not ok:
++                    input_shape_valid = False
++                    per_object_bytes = None
++                    slice_count = None
++                    total_bytes = None
++                    break
++                per_object_bytes.append(obj_bytes)
++                total_bytes += obj_bytes
++    except Exception:
++        input_shape_valid = False
++        object_count = None
++        slice_count = None
++        per_object_bytes = None
++        total_bytes = None
++
++    return {
++        "object_count": object_count,
++        "slice_count": slice_count,
++        "per_object_bytes": per_object_bytes,
++        "total_bytes": total_bytes,
++        "input_shape_valid": input_shape_valid,
++    }
++
++
++def build_p2p_read_metric_payload(
++    *,
++    start_perf_ns: int,
++    end_perf_ns: int,
++    start_wall_time_ns: int,
++    end_wall_time_ns: int,
++    attempted_bytes: int,
++    completed_bytes: int | None,
++    attempted_items: int,
++    completed_items: int | None,
++    outcome: str,
++    return_code: int | None,
++    exception_type: str | None,
++    request_id: str | None,
++    remote_request_id: str,
++    local_engine_id: str,
++    peer_engine_id: str | None,
++    remote_host: str,
++    session_id: str,
++    same_host: bool,
++    num_blocks: int,
++    num_groups: int,
++    tp_rank: int | None,
++    dp_rank_global: int | None,
++    dp_rank_local: int | None,
++    kv_role: str | None,
++    pull_offset: int | None,
++    local_memory_type: str,
++    network_type: str,
++    network_type_source: str,
++) -> dict[str, Any]:
++    """Build the P2P ``api_call_end`` payload for a sync READ call."""
++    duration_ns = end_perf_ns - start_perf_ns
++    return_code_counts: dict[str, int] | None = None
++    if return_code is not None:
++        return_code_counts = {str(return_code): 1}
++    payload: dict[str, Any] = {
++        "event": "api_call_end",
++        "phase": "data_plane",
++        "component": "p2p",
++        "connector": "MooncakeConnectorV1",
++        "backend": "transfer_engine",
++        "operation": "read",
++        "outcome": outcome,
++        "start_wall_time_ns": start_wall_time_ns,
++        "end_wall_time_ns": end_wall_time_ns,
++        "duration_ns": duration_ns,
++        "attempted_bytes": attempted_bytes,
++        "buffer_capacity_bytes": None,
++        "completed_bytes": completed_bytes,
++        "bytes_semantics": "logical_payload",
++        "attempted_items": attempted_items,
++        "completed_items": completed_items,
++        "item_unit": "descriptor",
++        "descriptor_count": attempted_items,
++        "return_code_counts": return_code_counts,
++        "exception_type": exception_type,
++        "request_id": request_id,
++        "remote_request_id": remote_request_id,
++        "local_engine_id": local_engine_id,
++        "peer_engine_id": peer_engine_id,
++        "dp_rank_global": dp_rank_global,
++        "dp_rank_local": dp_rank_local,
++        "tp_rank": tp_rank,
++        "kv_role": kv_role,
++        "rank": tp_rank,
++        "remote_host": remote_host,
++        "same_host": same_host,
++        "session_id": session_id,
++        "num_blocks": num_blocks,
++        "num_groups": num_groups,
++        "pull_offset": pull_offset,
++        "network_type": network_type,
++        "network_type_source": network_type_source,
++        "local_memory_type": local_memory_type,
++        "remote_memory_type": "npu_inferred",
++        "configured_protocol": None,
++        "fabric_mem_enabled": None,
++        "start_perf_ns_ref": start_perf_ns,
++    }
++    return payload
++
++
++def build_publish_ready_payload(
++    *,
++    end_wall_time_ns: int,
++    remote_request_id: str,
++    local_engine_id: str,
++    num_blocks: int,
++    kv_role: str,
++    tp_rank: int | None,
++    dp_rank_global: int | None,
++    dp_rank_local: int | None,
++) -> dict[str, Any]:
++    """Build the P-side ``publish_ready`` control-plane event."""
++    return {
++        "event": "publish_ready",
++        "phase": "control_plane",
++        "component": "p2p",
++        "connector": "MooncakeConnectorV1",
++        "backend": "transfer_engine",
++        "operation": "read",
++        "outcome": None,
++        "duration_ns": None,
++        "start_wall_time_ns": None,
++        "end_wall_time_ns": end_wall_time_ns,
++        "remote_request_id": remote_request_id,
++        "local_engine_id": local_engine_id,
++        "peer_engine_id": None,
++        "kv_role": kv_role,
++        "rank": tp_rank,
++        "dp_rank_global": dp_rank_global,
++        "dp_rank_local": dp_rank_local,
++        "tp_rank": tp_rank,
++        "num_blocks": num_blocks,
++        "start_perf_ns_ref": None,
++    }
++
++
++def _store_common_fields(
++    *,
++    configured_protocol: str,
++    fabric_mem_enabled: bool,
++    tp_rank: int | None,
++    dp_rank_global: int | None,
++    dp_rank_local: int | None,
++) -> dict[str, Any]:
++    return {
++        "component": "store",
++        "connector": "AscendStoreConnector",
++        "backend": "distributed_store",
++        "configured_protocol": configured_protocol,
++        "fabric_mem_enabled": fabric_mem_enabled,
++        "rank": tp_rank,
++        "dp_rank_global": dp_rank_global,
++        "dp_rank_local": dp_rank_local,
++        "tp_rank": tp_rank,
++        "kv_role": None,
++        "local_memory_type": "npu_inferred",
++        "remote_memory_type": "mooncake_managed",
++        "same_host": None,
++        "session_id": None,
++    }
++
++
++def build_store_put_metric_payload(
++    *,
++    start_perf_ns: int,
++    end_perf_ns: int,
++    start_wall_time_ns: int,
++    end_wall_time_ns: int,
++    input_summary: dict[str, Any],
++    result: list[int] | None,
++    exception_type: str | None,
++    configured_protocol: str,
++    fabric_mem_enabled: bool,
++    tp_rank: int | None,
++    dp_rank_global: int | None,
++    dp_rank_local: int | None,
++) -> dict[str, Any]:
++    """Build the Store PUT ``api_call_end`` payload."""
++    return _build_store_data_payload(
++        operation="put",
++        bytes_semantics="accepted_logical_payload",
++        start_perf_ns=start_perf_ns,
++        end_perf_ns=end_perf_ns,
++        start_wall_time_ns=start_wall_time_ns,
++        end_wall_time_ns=end_wall_time_ns,
++        input_summary=input_summary,
++        result=result,
++        exception_type=exception_type,
++        success_predicate=lambda v: v == 0,
++        configured_protocol=configured_protocol,
++        fabric_mem_enabled=fabric_mem_enabled,
++        tp_rank=tp_rank,
++        dp_rank_global=dp_rank_global,
++        dp_rank_local=dp_rank_local,
++    )
++
++
++def build_store_get_metric_payload(
++    *,
++    start_perf_ns: int,
++    end_perf_ns: int,
++    start_wall_time_ns: int,
++    end_wall_time_ns: int,
++    input_summary: dict[str, Any],
++    result: list[int] | None,
++    exception_type: str | None,
++    configured_protocol: str,
++    fabric_mem_enabled: bool,
++    tp_rank: int | None,
++    dp_rank_global: int | None,
++    dp_rank_local: int | None,
++) -> dict[str, Any]:
++    """Build the Store GET ``api_call_end`` payload.
++
++    GET ``sizes`` is destination buffer capacity, not requested payload, so
++    ``attempted_bytes`` is null and the total goes to
++    ``buffer_capacity_bytes``.
++    """
++    payload = _build_store_data_payload(
++        operation="get",
++        bytes_semantics="returned_logical_payload",
++        start_perf_ns=start_perf_ns,
++        end_perf_ns=end_perf_ns,
++        start_wall_time_ns=start_wall_time_ns,
++        end_wall_time_ns=end_wall_time_ns,
++        input_summary=input_summary,
++        result=result,
++        exception_type=exception_type,
++        success_predicate=lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0,
++        configured_protocol=configured_protocol,
++        fabric_mem_enabled=fabric_mem_enabled,
++        tp_rank=tp_rank,
++        dp_rank_global=dp_rank_global,
++        dp_rank_local=dp_rank_local,
++    )
++    # For GET, sum(sizes) is buffer capacity, not attempted payload.
++    payload["buffer_capacity_bytes"] = input_summary.get("total_bytes")
++    payload["attempted_bytes"] = None
++    return payload
++
++
++def _build_store_data_payload(
++    *,
++    operation: str,
++    bytes_semantics: str,
++    start_perf_ns: int,
++    end_perf_ns: int,
++    start_wall_time_ns: int,
++    end_wall_time_ns: int,
++    input_summary: dict[str, Any],
++    result: list[int] | None,
++    exception_type: str | None,
++    success_predicate,
++    configured_protocol: str,
++    fabric_mem_enabled: bool,
++    tp_rank: int | None,
++    dp_rank_global: int | None,
++    dp_rank_local: int | None,
++) -> dict[str, Any]:
++    duration_ns = end_perf_ns - start_perf_ns
++    object_count = input_summary.get("object_count")
++    slice_count = input_summary.get("slice_count")
++    per_object_bytes = input_summary.get("per_object_bytes")
++    input_shape_valid = input_summary.get("input_shape_valid", True)
++    total_bytes = input_summary.get("total_bytes")
++
++    outcome = "error"
++    completed_bytes: int | None = None
++    completed_items: int | None = None
++    success_count = 0
++    failure_count = 0
++    return_code_counts: dict[str, int] | None = None
++    invalid_result = False
++
++    if exception_type is not None:
++        outcome = "error"
++        completed_bytes = None
++        completed_items = None
++    elif result is None:
++        outcome = "error"
++        invalid_result = True
++    else:
++        return_code_counts = {}
++        for v in result:
++            key = str(v)
++            return_code_counts[key] = return_code_counts.get(key, 0) + 1
++        if len(result) == 0 and (object_count == 0 or object_count is None):
++            # Zero-key zero-result is a successful no-op.
++            outcome = "success"
++            success_count = 0
++            failure_count = 0
++            completed_bytes = 0
++            completed_items = 0
++        elif object_count is not None and len(result) != object_count:
++            outcome = "error"
++            invalid_result = True
++            success_count = sum(1 for v in result if success_predicate(v))
++            failure_count = len(result) - success_count if result else 0
++        else:
++            success_count = sum(1 for v in result if success_predicate(v))
++            failure_count = len(result) - success_count
++            if success_count == 0:
++                outcome = "error"
++            elif failure_count == 0:
++                outcome = "success"
++            else:
++                outcome = "partial"
++
++            completed_bytes = 0
++            for i, v in enumerate(result):
++                if not success_predicate(v):
++                    continue
++                if operation == "get":
++                    completed_bytes += int(v)
++                else:
++                    # put: per_object_bytes may be None on bad shape
++                    if per_object_bytes is not None and i < len(per_object_bytes):
++                        completed_bytes += int(per_object_bytes[i])
++                    elif total_bytes is not None and success_count > 0:
++                        # Fallback only when shape was valid; otherwise we
++                        # cannot attribute bytes safely.
++                        completed_bytes = total_bytes
++                        break
++            completed_items = success_count
++
++    payload: dict[str, Any] = {
++        "event": "api_call_end",
++        "phase": "data_plane",
++        "operation": operation,
++        "outcome": outcome,
++        "start_wall_time_ns": start_wall_time_ns,
++        "end_wall_time_ns": end_wall_time_ns,
++        "duration_ns": duration_ns,
++        "attempted_bytes": total_bytes if operation == "put" else None,
++        "buffer_capacity_bytes": None,
++        "completed_bytes": completed_bytes,
++        "bytes_semantics": bytes_semantics,
++        "attempted_items": object_count,
++        "completed_items": completed_items,
++        "item_unit": "object",
++        "descriptor_count": slice_count,
++        "return_code_counts": return_code_counts,
++        "exception_type": exception_type,
++        "object_count": object_count,
++        "slice_count": slice_count,
++        "success_count": success_count,
++        "failure_count": failure_count,
++        "hit_count": None,
++        "miss_count": None,
++        "error_count": failure_count,
++        "input_shape_valid": input_shape_valid,
++        "invalid_result": invalid_result,
++        "network_type": NETWORK_TYPE_UNKNOWN,
++        "network_type_source": SOURCE_NOT_EXPOSED,
++        "start_perf_ns_ref": start_perf_ns,
++    }
++    payload.update(
++        _store_common_fields(
++            configured_protocol=configured_protocol,
++            fabric_mem_enabled=fabric_mem_enabled,
++            tp_rank=tp_rank,
++            dp_rank_global=dp_rank_global,
++            dp_rank_local=dp_rank_local,
++        )
++    )
++    return payload
++
++
++def build_store_exists_metric_payload(
++    *,
++    start_perf_ns: int,
++    end_perf_ns: int,
++    start_wall_time_ns: int,
++    end_wall_time_ns: int,
++    keys: list[str],
++    result: list[int] | None,
++    exception_type: str | None,
++    configured_protocol: str,
++    fabric_mem_enabled: bool,
++    tp_rank: int | None,
++    dp_rank_global: int | None,
++    dp_rank_local: int | None,
++) -> dict[str, Any]:
++    """Build the Store EXISTS ``api_call_end`` (control-plane) payload."""
++    duration_ns = end_perf_ns - start_perf_ns
++    object_count = len(keys) if keys is not None else None
++    hit_count = 0
++    miss_count = 0
++    error_count = 0
++    return_code_counts: dict[str, int] | None = None
++    outcome = "error"
++    completed_items: int | None = None
++    invalid_result = False
++
++    if exception_type is not None:
++        outcome = "error"
++    elif result is None:
++        outcome = "error"
++        invalid_result = True
++    else:
++        return_code_counts = {}
++        for v in result:
++            key = str(v)
++            return_code_counts[key] = return_code_counts.get(key, 0) + 1
++            if v == 1:
++                hit_count += 1
++            elif v == 0:
++                miss_count += 1
++            else:
++                error_count += 1
++        if object_count is not None and len(result) != object_count and not (len(result) == 0 and object_count == 0):
++            outcome = "error"
++            invalid_result = True
++        elif error_count == 0:
++            outcome = "success"
++        elif hit_count + miss_count == 0:
++            outcome = "error"
++        else:
++            outcome = "partial"
++        completed_items = hit_count + miss_count
++
++    payload: dict[str, Any] = {
++        "event": "api_call_end",
++        "phase": "control_plane",
++        "operation": "exists",
++        "outcome": outcome,
++        "start_wall_time_ns": start_wall_time_ns,
++        "end_wall_time_ns": end_wall_time_ns,
++        "duration_ns": duration_ns,
++        "attempted_bytes": 0,
++        "buffer_capacity_bytes": None,
++        "completed_bytes": 0,
++        "bytes_semantics": "control_plane_no_payload",
++        "attempted_items": object_count,
++        "completed_items": completed_items,
++        "item_unit": "key",
++        "descriptor_count": None,
++        "return_code_counts": return_code_counts,
++        "exception_type": exception_type,
++        "object_count": object_count,
++        "slice_count": None,
++        "success_count": hit_count + miss_count,
++        "failure_count": error_count,
++        "hit_count": hit_count,
++        "miss_count": miss_count,
++        "error_count": error_count,
++        "input_shape_valid": True,
++        "invalid_result": invalid_result,
++        "network_type": NETWORK_TYPE_HOST_SIDE,
++        "network_type_source": SOURCE_CONTROL_PLANE,
++        "start_perf_ns_ref": start_perf_ns,
++    }
++    payload.update(
++        _store_common_fields(
++            configured_protocol=configured_protocol,
++            fabric_mem_enabled=fabric_mem_enabled,
++            tp_rank=tp_rank,
++            dp_rank_global=dp_rank_global,
++            dp_rank_local=dp_rank_local,
++        )
++    )
++    return payload
++
++
++def classify_p2p_network_type(local_memory_type: str) -> tuple[str, str]:
++    """Infer network_type for a P2P READ from the local runtime device kind."""
++    if local_memory_type in ("npu", "cuda", "ascend"):
++        return NETWORK_TYPE_NPU_SIDE, SOURCE_CONNECTOR_INFERENCE
++    return NETWORK_TYPE_UNKNOWN, SOURCE_CONNECTOR_INFERENCE
++
++
++def now_perf_ns() -> int:
++    return time.perf_counter_ns()
++
++
++def now_wall_ns() -> int:
++    return time.time_ns()
+diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
+index b161220e3..b65b9dc88 100644
+--- a/vllm_ascend/envs.py
++++ b/vllm_ascend/envs.py
+@@ -107,6 +107,12 @@ env_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK": lambda: bool(
+         int(os.getenv("VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK", "1"))
+     ),
++    # Whether to emit structured Mooncake transfer metric events
++    # (latency/bytes/IOPS) for P2P KV transfer and Mooncake Store operations.
++    # Valid values: 0 (disabled, default) or 1 (enabled).
++    # Non-zero non-integer values raise on read following the same rule as
++    # other boolean envs above. Not sensitive.
++    "VLLM_ASCEND_MOONCAKE_TRANSFER_METRICS": lambda: bool(int(os.getenv("VLLM_ASCEND_MOONCAKE_TRANSFER_METRICS", "0"))),
+ }
+ 
+ # end-env-vars-definition
