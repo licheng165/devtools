@@ -1007,6 +1007,9 @@ persisted_rows = {0: bitmap(79), 1: bitmap(22)}
   的 cardinality。
 - persisted rows 分组追踪，最终 barrier 是 79 AND 22，不是两组各79。
 - key/future/storer map 使用完整 save key。
+- 行级错误处理按 §17 方案 A 修订：transfer-window 行路径零逐行 ACK，错误经
+  error envelope 对称广播 + 本地归一化上抛；仅保留五个每步门控
+  （window_bind/bind/device_finish/finish/commit）。
 
 #### `lmcache_ascend/v1/npu_connector/npu_connectors.py`
 
@@ -1486,3 +1489,368 @@ semantic port；以 runtime registration 生成 79:22 topology ABI，在 P 侧�
 global slab 和 per-group 双 bank，在 D 侧使用完整 INDEXER 与 compact LATENT 稀疏
 驻留，并以 generation、source_done、persist_done 保证 1M PD 生命周期正确性。
 ```
+
+## 17. P 节点行级错误处理与 TP 确认协议修订（0910）
+
+### 17.1 背景与问题定位
+
+移植初期（Stage 4，LMCache-Ascend `344f7d8`/`e37f2ea`）为 transfer-window 行路径的
+每个阶段引入了 TP 全体一致性 ACK：每步 712 次逻辑确认，全部走 gloo CPU 组集合通信，
+同步执行在模型线程的行回调内。
+
+0910 前后 profile 对比证明该设计与 NPU 计算无关，是 2 倍 TTFT 的全部来源：
+
+- 移植前后所有 NPU 算子计数与耗时完全一致（aclnnSparseFlashAttention 79×~77µs、
+  quant/matmul/HCCL 计数不变），AICore 均值 146.6µs 不变。
+- 移植后每个 `mla_forward` 携带 ~970 行 host 侧 prelude：每前向 716 次
+  `gloo:all_gather`（移植前为 0，恰等于 ACK 数）、~620 次 H2D memcpy 与大量
+  aten 索引操作；设备空闲 74.3%。
+- 0910-1 将 712 次 ACK 批量化为 308 次门控 flush 后，步时 3.5→3.0s、
+  mla_forward 均值 37.7→32.2ms，方向正确但仍 2 倍；剩余 312 次 gloo 仍全是逐行
+  门控，且发布后 save flush 每步吸收 ~622ms 跨 rank 发布偏斜。
+
+对照 `origin/layerwise_prefill_cache` 原版：其 deferred layerwise put 路径每层
+零 CPU 集合通信，错误 = 本地 raise + 复用 shared-handle error envelope 广播 +
+vLLM worker 异常传播。结论：行级 TP 全体确认不是数据面正确性必需，属于过重的
+异常处理机制。
+
+### 17.2 候选方案对比
+
+| 方案 | 内容 | 每步集合通信 | 预期干净步 | 错误语义 | 改动量 | 状态 |
+|---|---|---|---|---|---|---|
+| **A（已采用）** | 删除全部逐行 ACK，仅保留 5 个每步门控 | ~5 | ~1.6-2.0s | 本地归一化上抛 + envelope + worker 传播 | 小（净 -62 行） | **0910-2 已实施** |
+| **B（已采用）** | 专用协议/发布线程：envelope 广播、门控与 publish（mooncake put/句柄注册）全部移至每 rank 专职线程，有界流水线与计算重叠 | ~5（全部移出模型线程） | 逼近基线 ~1.5s | 同 A，门控为有界等待 | 大（线程安全队列、finish join、abort 重设计） | **0910-4 已实施**（`VLLM_ASCEND_LAYERWISE_PROTOCOL_THREAD`，默认 off=A 行为） |
+| C（未采用，正交） | GC 治理：零代码可用 LMCache 既有 `py_enable_gc=false`（init 时 collect 后 disable）；更稳妥的 `freeze` 模式需新增开关（详见 §17.5） | 0 | 消除 GC 尖峰 | 不变 | 0（纯配置）或小（`_StepGC` 扩展） | 建议与 A/B 并行独立验证 |
+| D（未采用，已被 A 取代） | 每行 3 次 flush 合并为 1 次 | ~206 | ~200-300ms 改善 | 保留旧 gate 契约 | 小 | 仅作为不采用 A 时的过渡 |
+
+方案取舍依据：0910-2 日志中干净步剩余构成为 save flush 622ms、
+load_ready+source_done 254ms、publish 848ms、prepare_save 267ms、prepare_load
+90ms。方案 A 覆盖前三项中的 ACK 部分（~880ms + 偏斜吸收）；publish/prepare 的
+~1.1s 只能靠方案 B 移出关键路径；GC 放大（每请求约 6 次 1-2.2s gen2 停顿被
+集合通信放大为 4.5-12s 步）只能靠方案 C。
+
+### 17.3 方案 A 详细设计（已采用，0910-2 实施）
+
+#### 17.3.1 目标与边界
+
+transfer-window 行路径每行零 CPU 集合通信；每步仅保留五个门控。数据面正确性
+（页提交、PERSIST_DONE、D 节点可见性、设备排空一致性）完全保留，被删除的只是
+"每个 rank 在每个行阶段对其它 rank 的身份/错误一致性确认"。sync 后端
+（`layerwise_prefill_transfer_window=false` 的回退路径）不在本方案范围内，
+行为不变。
+
+#### 17.3.2 触达文件与修改点
+
+`lmcache_ascend/v1/layerwise_prefill_sync.py`：
+
+- `_validate()` 改为返回 `(group, ordinal, bank, name, error)` 五元组且永不
+  上抛半初始化返回：行身份解析（`metadata.row` → key）提前到验证 try 块之外，
+  即使验证失败也能推导出 row，供调用方继续该行的 envelope 广播序列。
+- 新增类属性 `_VALIDATE_ACK_ENABLED`：sync 后端为 True（保留 flush 型 validate
+  ACK），async 后端为 False（完全不 ACK）。原 `_VALIDATE_ACK_FLUSH` 删除。
+
+`lmcache_ascend/v1/layerwise_prefill_async.py`：
+
+- `LayerwisePrefillAsyncBackend` 类契约重写为方案 A 语义（类 docstring 即规范）。
+- `wait_for_load`：挂 `@_gc_diagnostics(on_error_only=True)`；验证失败先写入
+  `_pending_error`（根因优先），但仍然执行完整广播序列——`_prepare_load(row)`
+  （含 envelope）、`prepare_save`（pending 非空时跳过本地分配）、lookahead
+  `_prepare_load(row+1)`（无条件执行，保证对端广播序列可配对）、wait tickets；
+  回调末尾 `failure = self._pending_error or error`，非空则
+  `raise self._callback_failure(failure)`（SFA 前本地失败点）。
+- `_prepare_load`：删除 prepare_load/load_prepared 两个 ACK 与 summary 构造；
+  两个错误捕获点均汇入 `_pending_error`，由所属 `wait_for_load` 末尾统一上抛。
+- `finish_save`：挂 `@_gc_diagnostics(on_error_only=True)`；删除发布前
+  source_done 门控与逐源 save ACK；发布循环把 `error or failure` 携带进
+  `resolve_layerwise_prefill_row(error=...)`（根错误经 error envelope 对称到达
+  被动 rank）；仅 `error is None` 的源才提交 `_prefixes`、释放前驱、累计
+  `published_handles`；回调末尾统一 `raise self._callback_failure(failure)`
+  （HCOM 后本地失败点），失败时 `record.finished` 保持 False、所有权留给 abort。
+- 新增 `_callback_failure(error)`：ValueError / LayerwisePrefillFenceError
+  直通，其余异常归一化为 `ValueError(f"{type(error).__name__}: {error}")`，
+  保持"普通失败=干净中止、未知设备状态=隔离"的模型线程二分契约。
+- 删除 `_prepared_ack` 包装（无调用方）。
+- 保留不动：`bind_step` 的 window_bind ACK、sync `bind_step` 的 bind ACK、
+  `finish_step` 的 device_finish ACK 与 sync finish/commit ACK、`abort_step` 的
+  abort_devices 握手、`_fail_ack` 的 `failed_step_drained` 公共失败排水握手。
+
+`lmcache_ascend/v1/cache_engine.py`：不改动。`layerwise_prefill_ack(identity,
+error, *, flush=True)` 及 pending 批机制保留（sync 路径与引擎级单测仍使用；
+async 生产路径只剩 5 个 flush=True 调用，批机制自然空转）。
+
+#### 17.3.3 每行调用序列（现行）
+
+```text
+wait_for_load(row N)          # 模型线程, SFA 前
+  _validate(N)                # 无 ACK
+  _prepare_load(N)            # envelope 广播; 错误→_pending_error
+  prepare_save(N)             # 本地槽位分配; pending 时跳过
+  _prepare_load(N+1)          # lookahead envelope, 无条件执行
+  wait tickets                # compute-event 等待, 非 host fence
+  [失败→ 末尾本地 raise]
+submit_save(N)/submit_load(N) # pre-HCOM 仅入队; 错误→_pending_error
+finish_save(N)                # post-HCOM
+  complete tickets
+  发布循环: put → resolve(error envelope) → 提交/保留
+  [失败→ 末尾本地 raise]
+finish_step                   # 步末, 全 rank
+  drain → device_finish ACK → finish ACK → commit ACK(PERSIST_DONE/页提交)
+```
+
+#### 17.3.4 错误流转
+
+| 故障位置 | 传播路径 | 浮现点 |
+|---|---|---|
+| 本地校验/计划/分配失败 | `_pending_error` | 本 rank 的 `wait_for_load`/`finish_save` 末尾，归一化 ValueError |
+| 根 rank 行准备/发布失败 | `resolve_layerwise_prefill_row(error=...)` error envelope | 根本地 raise + 被动 rank 同行回调内收到 envelope 后 raise |
+| 连接器 native/event 失败 | submit 捕获 → `_pending_error` → drain 归并 | `finish_save` 末尾（或 drain 判定为 unknown 时 FenceError） |
+| 未知设备 fence | `_drain_devices` 二次探测 | LayerwisePrefillFenceError，隔离实例保留 owner |
+| 非对称本地失败（仅一 rank） | vLLM worker 异常传播（引擎回收） | 引擎级；与原版分支一致 |
+
+#### 17.3.5 测试契约（重写后钉死）
+
+1. 本地 raise 类：单 rank 或对称双 rank 断言 `wait_for_load`/`finish_save`
+   末尾抛出归一化错误（`test_row_preparation_errors_raise_locally_before_sfa`、
+   `test_previous_step_same_generation_callback_never_consumes_current_row`、
+   `test_errors_deferred_until_post_hcom_all_tp`）。
+2. envelope 传播类：根 rank 注入失败，被动 rank 在同一回调收到并 raise
+   （`test_root_row_preparation_error_reaches_passive_ranks_via_envelope`）。
+3. abort/释放顺序类：abort_devices 握手配对、release-after-drain、lookahead
+   恰好一次 drain、`_release` 仅在 `_abort_drained` 后释放
+   （`test_abort_drains_lookahead_once_before_any_release`、
+   `test_real_gloo_async_factory_adapter_shared_slab[abort-finish-drain]`）。
+4. 计数类：每步 ACK 恰为五个门控
+   （`test_actual_async_two_steps_packet_counts`、
+   `test_two_tp_steps_keep_five_gate_acks_...`、
+   `test_warm_load_uses_retained_lists_without_row_acknowledgements`）。
+
+#### 17.3.6 验收与已知残留
+
+- 回归：LMCache-Ascend layerwise 目标套件 895 passed / 4 real-NPU skipped；
+  ruff / py_compile / `git diff --check` 通过；净变化约 -62 行。
+- 观测：`window_stats['ack']['calls']` 每步 = 5；profile 每前向
+  `gloo:all_gather` ~5-7 次（其余为 envelope 功能性广播）。
+- 引入提交：`344f7d8`（stage4 逐阶段 ACK）→ `e37f2ea`（fast packet）→
+  0910-1 批量化 → 0910-2 方案 A（以仓库状态为准）。
+
+#### 17.3.7 方案 A 部署实测（0910-3，120k 单请求 33 步）
+
+部署后 profile（enhanced2 vs 部署前 enhanced）与 prefiller 日志逐项核对，
+方案 A **达到全部步级设计预期**：
+
+| 指标 | 预期（§17.3.2/17.3.6） | 0910-3 实测 | 判定 |
+|---|---|---|---|
+| gloo / 前向 | ~5-7 | **9**（且除最后 1 层外全为 0，其余在 warmup） | 符合 |
+| 每步 ACK 集合通信 | 5 | **5**（fast=3 + slow=2，save_parts ack=0.0） | 符合 |
+| mla_forward 均值 | ~20ms | **21.9ms**（pass1）/ 20.8ms（pass2），-32% | 符合 |
+| publish | 偏斜吸收消失 | 848 → **~225ms** | 符合 |
+| 干净步 | ~1.6-2.0s | 早期 **1.79-1.87s**，中晚期 2.3-3.0s（增长项） | 早期达标 |
+| NPU 算子/HCCL | 不变 | 计数完全不变；aten::select -64% | 符合 |
+
+profile 佐证：4 层周期峰值削平（大层 46ms → 27-33ms）；设备空闲/前向
+2.75s → ~1.05s；`aclrtSynchronizeEvent` 总量 6.5 倍（55.9→364ms，单次最大
+19.6ms）为 gloo 消除后设备等待显式化的预期代价，非回归。
+
+**但 TTFT 160 → 140s（基线 66s，容许 ≤99s）未达标**——33 步合计 114.5s，
+差距不在方案 A 本身，经日志核算分解为三块（B/C 的启动依据）：
+
+1. **GC gen2 尖峰 ~+32s**：8 个尖峰步（6.1/10.7/3.8/3.8/11.5/4.2/8.4/3.6s，
+   步 10/17/22/23/27/30/31/32），单 rank 0.9-2.9s 停顿经 complete_save/bind
+   门控放大（方案 C 领地）。
+2. **步内线性增长 ~+12-15s**：bind 门控 60→473ms（payload 16KB→621KB 走
+   object fallback）、prepare_load 91→474ms（load ticket 前缀列表随步增长）
+   ——增量 bind/ticket 修复项。
+3. **固定 host ~1.1s/步**：publish 225 + prepare_save 302 + submit/complete
+   ~350 + remote_submit 173ms 等（方案 B 领地，0910-4 已实施）。
+
+关键洞察：早期干净步（1.79s）已达到甚至优于移植前每步墙钟（~2.0s）；若
+消除 GC 尖峰与增长项，无需方案 B 即可逼近 1.5x 容差边界（该结论直接触发了
+B/C 的实施顺序调整）。
+
+
+### 17.4 方案 B 详细设计（专用协议/发布线程，0910-4 已实施）
+
+#### 17.4.1 目标与动机
+
+方案 A 之后模型线程仍串行承担 publish（0910-2 日志 ~850ms/步；0910-3 实测
+降至 ~225ms，见 §17.3.7）与 prepare（~360ms/步）。方案 B 把所有 lmcache
+CPU 组集合通信与发布 I/O 移出模型线程，与逐层计算重叠，目标干净步逼近
+~1.5s 基线。
+
+#### 17.4.2 架构
+
+每 rank 一个专职 `LayerwisePrefillProtocolThread`（建议新文件
+`lmcache_ascend/v1/layerwise_prefill_protocol.py`），是本 rank 唯一的 lmcache
+CPU 组集合通信发射者，消除 0910-1 发现的"多发射点导致 gloo 调用序错配死锁"
+问题（单线程发射天然保序，无需再依赖"回调完成广播序列后才 raise"纪律）。
+
+线程职责：
+
+1. envelope 广播：`_broadcast_shared_envelope` / `_receive_shared_envelope`
+   （替代模型线程内的 `resolve_layerwise_prefill_row` 同步调用）。
+2. 发布流水线：`batched_put_sync_required`（LocalCPU put）、共享句柄构造与
+   注册、`_release` 前驱、`_prefixes` 提交。
+3. 五个每步门控与 abort_devices 握手（在队列排空后执行）。
+
+模型线程职责（保留）：`_validate` 本地校验、`_plan`、`prepare_save` 槽位分配
+（必须先于 D2H submit）、D2H/H2D enqueue、gate 等待。
+
+#### 17.4.3 数据平面与同步
+
+- 描述符队列：`queue.Queue`（或 `SimpleQueue` + 计数信号量），元素为冻结的行
+  描述符（`_AsyncRow` 标识 + `_SaveSource` 不可变快照）。深度与字节上限直接
+  复用现有窗口限额（jobs=8 / bytes=64MiB / futures=8）：`finish_save` 在入队
+  前检查，超限则阻塞——即把现有 managed window 的"准入限制"语义从 admit
+  迁移到 publish。
+- gate 语义：门控变为线程返回的 `Future`/`Event` 的有界等待（生产中门控等待
+  上界=对端最慢发布者，且不再占用模型线程的集合通信栈）。
+- happens-before：`_prefixes` 由协议线程写、下一 step 的模型线程读，通过
+  commit 门控的 Event 建立先行发生关系；步内只读不可变快照。
+- `finish_step`：join 语义——等待队列排空 + device_finish/finish/commit 门控
+  由协议线程执行并回置结果；`wait_for_save`/PERSIST_DONE 接口不变。
+- PERSIST_DONE / D 节点可见性：仍由 commit 门控界定，只是执行者变为协议线程；
+  D 节点读取不早于 commit 的约束不变。
+
+#### 17.4.4 生命周期与错误处理
+
+- 启动：backend 构造时按 feature flag 启动线程；worker 退出时入队哨兵并 join。
+- 错误：沿用方案 A 语义——线程内失败写入共享 `_pending_error`（加锁或改
+  Concurrent 结构），模型线程在下一个回调入口或 gate 等待处发现并本地 raise；
+  根错误仍走 error envelope（由线程广播，天然对称）。
+- abort：模型线程置 poison 标志并取消未处理描述符；协议线程对在飞发布完成
+  drain 后进入 abort_devices 握手；`_unsafe_transfer` 隔离语义不变。
+- 线程内不捕获的异常 = 该 rank worker 异常（引擎回收），与方案 A 一致。
+
+#### 17.4.5 开关、测试与回滚
+
+- 开关：`vllm_ascend/envs.py` 新增 `VLLM_ASCEND_LAYERWISE_PROTOCOL_THREAD`
+  （默认 off = 方案 A 行为），便于 A/B 对比与回滚。
+- 测试：现有 895 用例在开关 on/off 双跑；新增三类——发布滞后压力（store 门控
+  下队列有界回压）、abort 撞在飞发布、`_prefixes` 跨线程快照一致性
+  （线程 sanitizer 或事件交错注入）。
+- 风险：模型线程与协议线程对 connector/storage 的并发访问需要逐点审计
+  （pin/pin monitor 为进程级锁，天然串行；mooncake 句柄注册需确认线程安全性）。
+- 启动判据：方案 A 部署后干净步仍 >2s 且 profile 证实剩余瓶颈为 publish/prepare。
+
+#### 17.4.6 实施记录（0910-4）
+
+新文件 `lmcache_ascend/v1/layerwise_prefill_protocol.py`：
+`LayerwisePrefillProtocolThread` 持有 FIFO `SimpleQueue` + 容量条件变量，
+以 weakref 引用 backend（被丢弃的 backend 可回收，不阻塞线程生命周期）。
+描述符四类：`publish`（携带 record 与已捕获 failure）、`resolve`（bootstrap
+行解析）、`finish_step`（device_finish 门控 + 同步 finish_step 尾部：校验、
+finish/commit 门控、root 远端提交与 drain、步骤 Future）、`abort`。失败协议：
+publish 失败"返回"（根因已随 error envelope 对称到达），其它描述符失败沿
+方案 A 同形上抛；两者都记录首个 failure、取消未开始描述符，且 abort 描述符
+在取消态仍被派发（对端线程在同一序列位置截断，abort_devices 仍配对）。
+
+`layerwise_prefill_async.py` 集成要点（相对 §17.4.2 的两处收敛）：
+
+1. **window_bind/bind 门控留在模型线程**：sync `bind_step` 内联了
+   `initialize_layerwise_prefill_layout`/`prepare_layerwise_prefill_slots` 等
+   connector（设备域）调用，整体搬线程违反模型线程职责划分；而上一步的
+   finish join 保证 bind 时队列必空，bind 入口以 `queued == 0` 显式断言
+   单发射者不变量。因此"五门控中三上线程、二留模型线程（空队列态）"。
+2. **lookahead 解析延迟的冲刷点在 `wait_for_load` 末尾**（而非
+   `submit_load`）：保持与方案 A 完全一致的回调边界——错误仍在当行回调
+   末上抛、回调内事件序列不变，重叠窗口为当前行自身的 host 工作。
+
+其余按设计落地：`finish_save` 仅做设备 fence + 容量准入 + 入队（失败经
+envelope 传递、本地 raise 移至下一入口，并立即卸下 GC 步回调）；`_prepare_save`
+仅保留不可分行超限错误（跨行预算改为入队准入 `await_publication_capacity`，
+jobs/bytes 上限语义不变，`pending_*` 观测口径随之从 admit 移到 publish）；
+`_protocol_publish` 失败时保留 sources 归属（与内联路径 raise-before-cleanup
+一致，abort 释放 fresh）；`window_stats['protocol']` 暴露队列观测。
+
+验收：LMCache-Ascend 单仓 `tests/v1`（排除 NPU-only 目录）开关 off/on 双跑，
+失败集合与改动前基线逐条相同（658 条环境失败不变），layerwise 相关
+250(off)/258(on) 用例全绿；新增
+`tests/v1/test_layerwise_prefill_protocol.py` 7 例（模型线程卸载证明、队列序、
+容量回压、error envelope 跨 rank + 队列截断、门控失败 drain 握手、close join、
+开关 off 无线程）；两进程真 gloo 工厂适配用例 on 态通过。ruff/py_compile 干净。
+
+
+### 17.5 方案 C 详细设计（GC 治理，未实施，与 A/B 正交）
+
+#### 17.5.1 目标与依据
+
+0910-2 日志：每请求约 6 次 gen2 停顿（单 rank 1-2.2s，`window_stats['gc']`
+gen2 total/max 可见），经门控集合通信放大为 4.5-12s 的步，累计约 45s/请求。
+LMCache 仓已有引擎级开关 `py_enable_gc`（默认 True；置 false 时引擎初始化
+collect 一次后 `gc.disable()`），可直接用于纯配置实验；更稳妥的 freeze/步末
+有界回收模式需要按 §17.5.2 新增。
+
+#### 17.5.2 设计
+
+两个层级，可先纯配置实验、再按需固化：
+
+C0（零代码，立即可试）：LMCache 既有开关 `py_enable_gc`（`lmcache/v1/config.py`
+extra_config，默认 True；`lmcache/v1/cache_engine.py` 引擎初始化处
+`gc.collect()` 后按开关 `gc.disable()`）。P 节点 YAML/env 设
+`py_enable_gc=false` 即完全关闭分代回收。风险：无周期回收，循环引用垃圾
+（异常 traceback、互引用元数据；tensor 由 refcount 管理不受影响）无界堆积，
+只适合短周期验证实验。
+
+C1（小改动，固化方案）：`vllm_ascend/envs.py` 新增
+
+```text
+VLLM_ASCEND_LAYERWISE_GC_MODE = default | freeze | stepwise   (默认 default)
+```
+
+实现锚点：扩展现有 `_StepGC`（`layerwise_prefill_async.py`，已挂
+`gc.callbacks` 诊断与步界快照）：
+
+- `freeze`：backend 构造（worker 初始化完成、长生命周期对象已建立）后执行
+  `gc.collect()` + `gc.freeze()`，并将阈值调整为大 gen0（如
+  `gc.set_threshold(700_000, 25, 25)`）——冷对象移出分代，使运行期只做廉价的
+  gen0 回收。
+- `stepwise`：保留 C0 的 `gc.disable()`，并在每步 commit 门控后（该点本已全
+  rank 同步、且不在 kernel 发射路径）由 `_StepGC` 执行一次有界的手动
+  `gc.collect(0)`，消除循环引用垃圾无界堆积的风险。
+- 诊断：`window_stats['gc']` 增加 mode 字段；`[PREFILL_ASYNC_GC]` 告警保留，
+  用作 C 前后对比的直接证据。
+
+#### 17.5.3 验证与风险
+
+- 验证：同一 120k 请求 A/B 对照——总步数、尖峰步数量、`gc` 计数器、TTFT；
+  长稳观测 worker RSS（禁用或 gen0-only 后引用环泄漏的最大风险面是 Python 元
+  数据环而非 tensor——tensor 由 refcount 管理，不受 GC 开关影响）。
+- 风险与回退：C0 只作实验；RSS 持续增长或长稳回退则改 `freeze` 或回 `default`；
+  均为配置/单开关回滚，无协议回滚面。
+- 决策：独立于方案 A/B 验证，若消除全部尖峰步，可将 `freeze` 固化为 P 节点
+  默认并在详设 §10 配置方案中登记。
+
+### 17.6 方案 D 详细设计（门控合并，未实施，已被 A 取代）
+
+#### 17.6.1 设计
+
+在 0910-1 批量化基础上进一步合并：每行仅保留发布后末源 save flush（携带
+validate/prepare_load/load_prepared/prepare_save/source_done 全部批状态），
+删除 load_ready 与 source_done 两个门控；集合通信 308→~206 次/步，预期收益
+~200-300ms。错误浮现点后移到"下一回调的 flush"；并发 abort 与发布广播的
+错配窗口依赖步级 abort 约定或 gloo 超时兜底。
+
+#### 17.6.2 为何被 A 取代
+
+- 收益上限仅 ~0.3s，且保留逐行身份一致性确认的全部复杂契约（批比较、
+  广播序列纪律、错误搭乘规则、abort 配对特例）；
+- A 以更小代码量（净 -62 行）删除整个机制类别，错误语义回到原版分支量级；
+- D 仅在"必须保留全 rank 同回调点浮现契约"的前提下才值得实现，该前提已被
+  0910 决策否决。保留本节仅作决策记录。
+
+### 17.7 观测与验收（合并）
+
+- 方案 A 验收与部署实测数据见 §17.3.6 / §17.3.7；启动 B/C 的判据见
+  §17.4.5 / §17.5.3。
+- 通用观测面不变：`[PREFILL_SYNC_STEP]` 行、`window_stats`（ack/gc/async_host）、
+  CANN profile 的 `gloo:all_gather` 计数与设备空闲占比。
+
+### 17.8 回滚
+
+- 方案 A：单仓（LMCache-Ascend）回退到 0910-1 批量化版本即可，无需其它三仓
+  配合；错误语义回退为"同一回调点全体 rank 经门控 mismatch 浮现"。
+- 方案 B：`VLLM_ASCEND_LAYERWISE_PROTOCOL_THREAD=0` 回退到 A 行为，无部署面
+  变化。
+- 方案 C：`py_enable_gc` / `VLLM_ASCEND_LAYERWISE_GC_MODE` 回默认值即可，纯
+  配置回滚，无协议回滚面。
+- 方案 D：不适用（未实施）。
