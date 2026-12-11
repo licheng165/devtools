@@ -1,0 +1,705 @@
+MemFabric Hybrid v1.3.1 | Ascend A2 single-host SHARED MTE sparse_copy backport
+
+Base 137c52fb9f4275c80acc51d73e09928aee86b2d5 (v1.3.1).
+Apply with git apply. The upstream project and its code use Mulan PSL v2.
+This is a local adaptation, not an upstream release. It does not enable
+cross-node SHARED, AICPU entry gather, or PD destination registration.
+
+Upstream source references
+https://gitcode.com/Ascend/memfabric_hybrid/commit/a7695dc1017620db8fee86c5766a0d6c3cf1e079
+https://gitcode.com/Ascend/memfabric_hybrid/commit/d8f14cbfa808867ef40b2c9f03b1cf7f233eed35
+https://gitcode.com/Ascend/memfabric_hybrid/commit/f0a8bd29c0871fdb0cefcf90cc32f92f61cf4356
+
+The 910B3 build target follows the upstream A2 default. Check your SKU and CANN.
+A separate local identifier rename avoids a libc MAP_HUGE_1GB macro collision.
+Build a new wheel and run mfcli kernel install --soc-version A2 in a clean
+writable NPU environment. Run test_mf_a2_offload.py before vLLM integration.
+
+diff --git a/examples/kv_offload/local_dram_offload/local_dram_offload.py b/examples/kv_offload/local_dram_offload/local_dram_offload.py
+index a633f61acc6efd767c11804faedb1ee022908370..0cac89797e3b228ccdc82bff5e0126c4eef514a5 100644
+--- a/examples/kv_offload/local_dram_offload/local_dram_offload.py
++++ b/examples/kv_offload/local_dram_offload/local_dram_offload.py
+@@ -38,7 +38,7 @@ time_with_npu_event = _timing.time_with_npu_event
+ 
+ ONE_GIB = 1 << 30
+ DEFAULT_WORLD_SIZE = 4
+-CHIP_MAX_WORLD_SIZE = {"A3": 16, "A5": 8}
++CHIP_MAX_WORLD_SIZE = {"A2": 8, "A3": 16, "A5": 8}
+ FALLBACK_MAX_WORLD_SIZE = 8
+ K_DIM = 512
+ V_DIM = 64
+@@ -83,8 +83,13 @@ def _rank_main(rank_id: int, device_id: int, world_size: int, port: int, sync: m
+         data['len']['keys'].append(cpu_key.numel() * elem_type.itemsize)
+         data['len']['values'].append(cpu_value.numel() * elem_type.itemsize)
+ 
+-    size = len(data['cpu']['key_ptrs'] + data['cpu']['value_ptrs'])
+-    src_ptrs = torch.tensor(data['cpu']['key_ptrs'] + data['cpu']['value_ptrs'], dtype=torch.int64).npu()
++    host_ptrs = data['cpu']['key_ptrs'] + data['cpu']['value_ptrs']
++    size = len(host_ptrs)
++    if _detect_chip_type() == "A2":
++        host_ptrs = [offload.get_dva(ptr) for ptr in host_ptrs]
++        if not all(host_ptrs):
++            raise RuntimeError(f"rank_id:{rank_id} offload.get_dva failed for local DRAM")
++    src_ptrs = torch.tensor(host_ptrs, dtype=torch.int64).npu()
+     dst_ptrs = torch.tensor(data['npu']['key_ptrs'] + data['npu']['value_ptrs'], dtype=torch.int64).npu()
+     len_ptrs = torch.tensor(data['len']['keys'] + data['len']['values'], dtype=torch.int32).npu()
+     size_ptr = torch.tensor(size, dtype=torch.int32).npu()
+diff --git a/examples/kv_offload/shared_dram_offload/shared_dram_offload.py b/examples/kv_offload/shared_dram_offload/shared_dram_offload.py
+index f4ccfed5e017cc470d3ceba3553d06f5a35547e7..8a85db2f5a05b65a214db4e7ef69a4f411482f1a 100644
+--- a/examples/kv_offload/shared_dram_offload/shared_dram_offload.py
++++ b/examples/kv_offload/shared_dram_offload/shared_dram_offload.py
+@@ -17,7 +17,7 @@ import os.path
+ 
+ import torch
+ import torch.distributed as dist
+-import torch_npu
++import torch_npu  # noqa: F401  # registers the NPU backend
+ import memfabric_hybrid as mf
+ from memfabric_hybrid import offload
+ 
+@@ -38,7 +38,7 @@ time_with_npu_event = _timing.time_with_npu_event
+ 
+ ONE_GIB = 1 << 30
+ DEFAULT_WORLD_SIZE = 4
+-CHIP_MAX_WORLD_SIZE = {"A3": 16, "A5": 8}
++CHIP_MAX_WORLD_SIZE = {"A2": 8, "A3": 16, "A5": 8}
+ FALLBACK_MAX_WORLD_SIZE = 8
+ DEFAULT_PORT = 23456
+ K_DIM = 512
+@@ -97,9 +97,19 @@ def _rank_main(rank_id: int, device_id: int, world_size: int, port: int, sync: m
+     size_ptr = torch.tensor(size, dtype=torch.int32).npu()
+     device = data['npu']['keys'][0].device
+ 
+-    group = dist.init_process_group("hccl", init_method=f'tcp://127.0.0.1:{port}', rank=rank_id, world_size=world_size)
++    dist.init_process_group("hccl", init_method=f'tcp://127.0.0.1:{port}', rank=rank_id, world_size=world_size)
+     dist.broadcast(src_ptrs, src=0)
+ 
++    chip_type = _detect_chip_type()
++    if chip_type == "A2":
++        # This example allocates every source from one contiguous rank-0 pool.
++        hva = src_ptrs[0].item()
++        dva = offload.get_dva(hva)
++        if not dva:
++            raise RuntimeError(f"rank_id:{rank_id} offload.get_dva failed for shared DRAM")
++        if dva != hva:
++            src_ptrs.add_(dva - hva)
++
+     total_bytes = sum(data['len']['keys']) + sum(data['len']['values'])
+ 
+     def copy_fn():
+@@ -116,8 +126,9 @@ def _rank_main(rank_id: int, device_id: int, world_size: int, port: int, sync: m
+         dst_sum = dst_tensor.sum().item()
+         assert dst_sum == 0, f"rank_id:{rank_id} dst tensor values not correct: {dst_tensor}"
+ 
++    # Keep rank 0's pool alive until all peers finish reading it.
++    sync.wait(timeout=180)
+     offload.uninitialize()
+-    sync.wait()
+ 
+ 
+ def _detect_chip_type() -> str:
+diff --git a/src/acc_offload/csrc/acc_offload_shared_dram_entry.cpp b/src/acc_offload/csrc/acc_offload_shared_dram_entry.cpp
+index 915a9a802bc1e2eaf3ff51e0a61a735871c3d2ef..3d48cbab09d394b900381f475e8645bb762df665 100644
+--- a/src/acc_offload/csrc/acc_offload_shared_dram_entry.cpp
++++ b/src/acc_offload/csrc/acc_offload_shared_dram_entry.cpp
+@@ -308,6 +308,13 @@ int32_t AccOffloadSharedDramEntry::CreateEntityAndPool(const offload_config_t &c
+     options_.bmType = HYBM_TYPE_HOST_INITIATE;
+     options_.memType = HYBM_MEM_TYPE_HOST;
+     options_.bmDataOpType = HYBM_DOP_TYPE_MTE;
++    if (ock::mf::DlAclApi::GetAscendSocType() == ock::mf::ASCEND_910B) {
++        if (multiNode_) {
++            OFFLOAD_LOG_ERROR("Ascend 910B shared MTE requires all pool ranks on the same host");
++            return OFFLOAD_ERROR;
++        }
++        options_.bmDataOpType = static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_MTE | HYBM_DOP_TYPE_HOST_SHM);
++    }
+     options_.rankCount = config.worldSize;
+     options_.rankId = config.rankId;
+     options_.devId = config.deviceId;
+@@ -589,6 +596,24 @@ int32_t AccOffloadSharedDramEntry::GetDva(uint64_t hostPtr, uint64_t *dvaPtr)
+         OFFLOAD_LOG_ERROR("device pointer output is null, hostPtr: " << hostPtr << ", entityId: " << entityId_);
+         return OFFLOAD_ERROR;
+     }
++    if ((options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0) {
++        // A peer can have zero local allocation. Validate the reservation, then require a real mapped slice.
++        *dvaPtr = 0;
++        const auto poolBase = reinterpret_cast<uint64_t>(hostGva_);
++        if (!inited_ || hostGva_ == nullptr || options_.maxDRAMSize == 0 || hostPtr < poolBase ||
++            (hostPtr - poolBase) / options_.maxDRAMSize >= options_.rankCount) {
++            OFFLOAD_LOG_ERROR("shared host address outside pool, rankId: " << options_.rankId);
++            return OFFLOAD_ERROR;
++        }
++        auto ret = hybm_gva_to_va(hostPtr, HYBM_MEM_TYPE_DEVICE, dvaPtr);
++        if (ret != OFFLOAD_OK || *dvaPtr == 0) {
++            *dvaPtr = 0;
++            OFFLOAD_LOG_ERROR("no local device mapping for shared host address, rankId: " << options_.rankId
++                                                                                         << ", ret: " << ret);
++            return OFFLOAD_ERROR;
++        }
++        return OFFLOAD_OK;
++    }
+     if (ValidateHostPointer(hostPtr) != OFFLOAD_OK) {
+         return OFFLOAD_ERROR;
+     }
+@@ -665,6 +690,10 @@ int32_t AccOffloadSharedDramEntry::EntryGather(uint64_t dstPtr, uint64_t idsPtr,
+         return OFFLOAD_ERROR;
+     }
+ 
++    if ((options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0) {
++        OFFLOAD_LOG_ERROR("entry gather requires a contiguous device pool and is unsupported on 910B shared MTE");
++        return OFFLOAD_ERROR;
++    }
+     AccOffloadEntryGatherLayout layout = entryTable_;
+     layout.poolGva = reinterpret_cast<uint64_t>(hostGva_);
+     return AccOffloadLaunchApi::AccOffloadEntryGather(dstPtr, idsPtr, countPtr, layout, devIdx);
+diff --git a/src/acc_offload/csrc/operators/CMakeLists.txt b/src/acc_offload/csrc/operators/CMakeLists.txt
+index db59bf753ce0ad8d32ac755a4acaac0480c28429..638d8ca38ddb65a42001cab8a1588d49838183b8 100644
+--- a/src/acc_offload/csrc/operators/CMakeLists.txt
++++ b/src/acc_offload/csrc/operators/CMakeLists.txt
+@@ -9,7 +9,7 @@ if (NOT CMAKE_BUILD_TYPE)
+ endif ()
+ 
+ if (NOT SOC_VERSION)
+-    message(FATAL_ERROR "SOC_VERSION must be set, e.g. -DSOC_VERSION=ascend910_9382 (A3) or ascend950pr_9599 (A5)")
++    message(FATAL_ERROR "SOC_VERSION must be set, e.g. Ascend910B3 (A2), ascend910_9382 (A3) or ascend950pr_9599 (A5)")
+ endif ()
+ message(STATUS "acc_offload: SOC_VERSION = ${SOC_VERSION}")
+ 
+@@ -28,7 +28,9 @@ ascendc_include_directories(mf_accoffload_kernel PRIVATE
+ 
+ # Map SOC_VERSION to the ACC_SOC_VERSION_Ax macros the kernels branch on
+ # (same naming as the install-time g++ build of acc_offload_operators_launch.cpp).
+-if (SOC_VERSION MATCHES "^ascend950")
++if (SOC_VERSION MATCHES "^(Ascend910B|ascend910b)")
++    ascendc_compile_definitions(mf_accoffload_kernel PRIVATE ACC_SOC_VERSION_A2=1)
++elseif (SOC_VERSION MATCHES "^ascend950")
+     ascendc_compile_definitions(mf_accoffload_kernel PRIVATE ACC_SOC_VERSION_A5=1)
+ elseif (SOC_VERSION MATCHES "^ascend910")
+     ascendc_compile_definitions(mf_accoffload_kernel PRIVATE ACC_SOC_VERSION_A3=1)
+diff --git a/src/acc_offload/csrc/operators/acc_offload_sparse_copy.h b/src/acc_offload/csrc/operators/acc_offload_sparse_copy.h
+index 52bd9249f940fae2a551ecd2584e0da5b75ba7cc..df4740579f766eb5bc4484d4469819d431bd02ff 100644
+--- a/src/acc_offload/csrc/operators/acc_offload_sparse_copy.h
++++ b/src/acc_offload/csrc/operators/acc_offload_sparse_copy.h
+@@ -18,7 +18,6 @@
+ #define HYBM_AICORE_KERNEL __attribute__((always_inline)) __aicore__ __inline__
+ 
+ constexpr int64_t UB_ONCE_SIZE = 176 * 1024;
+-constexpr int64_t UB_DOUBLE_BUFFER_SIZE = 88 * 1024;
+ 
+ template<typename T>
+ class OffloadMoeSparseCopyKernel {
+@@ -116,124 +115,160 @@ public:
+ 
+     HYBM_AICORE_KERNEL void Init(AscendC::TPipe *pipe, GM_ADDR inputs, GM_ADDR outputs, GM_ADDR lens, GM_ADDR size)
+     {
+-        pipe_ = pipe;
+         aivNum_ = AscendC::GetBlockNum();
+         aivIndex_ = AscendC::GetBlockIdx();
+ 
+         size_ = *(reinterpret_cast<__gm__ uint32_t *>(size));
+-        half_ = size_ >> 1;
+         inputs_ = reinterpret_cast<__gm__ uint64_t *>(inputs);
+         outputs_ = reinterpret_cast<__gm__ uint64_t *>(outputs);
+         lens_ = reinterpret_cast<__gm__ uint32_t *>(lens);
+ 
+-        pipe_->InitBuffer(bindQueue_, 2, UB_DOUBLE_BUFFER_SIZE);
++        pipe->InitBuffer(bindQueue_, BUFFER_COUNT, SLOT_BYTES);
+     }
+ 
+     HYBM_AICORE_KERNEL void Process()
+     {
+-        uint32_t group;
+-        GroupCtx cur;
+-        if (!FirstGroup(group, cur)) {
+-            return;
++        uint32_t pairs = size_ / 2;
++        uint32_t pairsPerCore = (pairs + aivNum_ - 1) / aivNum_;
++        uint32_t begin = aivIndex_ * pairsPerCore;
++        uint32_t end = begin + pairsPerCore < pairs ? begin + pairsPerCore : pairs;
++        for (uint32_t i = begin; i < end;) {
++            auto k = LoadEntry(i);
++            auto v = LoadEntry(i + pairs);
++            uint16_t rows = BatchRows(i, end, pairs, k, v);
++            CopyPair(k, v, rows);
++            i += rows;
+         }
+-        CopyIn(cur);
+-        while (true) {
+-            GroupCtx next;
+-            bool hasNext = NextGroup(group, next);
+-            if (hasNext) {
+-                CopyIn(next);
+-            }
+-            CopyOut(cur);
+-            if (!hasNext) {
+-                break;
+-            }
+-            cur = next;
++        if ((size_ & 1) && aivIndex_ == 0) {
++            CopyPair(LoadEntry(size_ - 1), {}, 1);
+         }
+         AscendC::PipeBarrier<PIPE_ALL>();
+     }
+ 
+ private:
+-    struct GroupCtx {
+-        uint64_t kSrc = 0;
+-        uint64_t kDst = 0;
+-        uint32_t kBytes = 0;
+-        uint64_t vSrc = 0;
+-        uint64_t vDst = 0;
+-        uint32_t vBytes = 0;
++    struct Entry {
++        uint64_t src;
++        uint64_t dst;
++        uint32_t remaining;
++        uint32_t srcGap = 0;
++        uint32_t dstGap = 0;
++
++        HYBM_AICORE_KERNEL bool SetStrides(const Entry &next)
++        {
++            uint64_t bytes = static_cast<uint64_t>(remaining) * sizeof(T);
++            uint64_t readGap = next.src - src - bytes;
++            uint64_t writeGap = next.dst - dst - bytes;
++            if (next.remaining != remaining || readGap > UINT32_MAX || writeGap > UINT32_MAX) {
++                return false;
++            }
++            srcGap = static_cast<uint32_t>(readGap);
++            dstGap = static_cast<uint32_t>(writeGap);
++            return true;
++        }
++
++        HYBM_AICORE_KERNEL bool MatchesRow(const Entry &next, uint32_t row) const
++        {
++            uint64_t bytes = static_cast<uint64_t>(remaining) * sizeof(T);
++            return next.remaining == remaining && next.src == src + row * (bytes + srcGap) &&
++                   next.dst == dst + row * (bytes + dstGap);
++        }
++
++        HYBM_AICORE_KERNEL void Advance(uint32_t count)
++        {
++            src += count * sizeof(T);
++            dst += count * sizeof(T);
++            remaining -= count;
++        }
+     };
+ 
+-    HYBM_AICORE_KERNEL bool LoadGroup(uint32_t group, GroupCtx &ctx)
++    HYBM_AICORE_KERNEL Entry LoadEntry(uint32_t index)
+     {
+-        uint32_t vIdx = group + half_;
+-        ctx.kSrc = inputs_[group];
+-        ctx.kDst = outputs_[group];
+-        ctx.kBytes = lens_[group] * static_cast<uint32_t>(sizeof(T));
+-        ctx.vSrc = inputs_[vIdx];
+-        ctx.vDst = outputs_[vIdx];
+-        ctx.vBytes = lens_[vIdx] * static_cast<uint32_t>(sizeof(T));
+-        return (ctx.kBytes + ctx.vBytes) > 0;
++        return {inputs_[index], outputs_[index], lens_[index]};
+     }
+ 
+-    HYBM_AICORE_KERNEL bool FirstGroup(uint32_t &group, GroupCtx &ctx)
++    HYBM_AICORE_KERNEL static uint64_t AlignedElements(uint32_t count)
+     {
+-        group = aivIndex_;
+-        if (group >= half_) {
+-            return false;
++        constexpr uint32_t elementsPerBlock = BLOCK_BYTES / sizeof(T);
++        return (static_cast<uint64_t>(count) + elementsPerBlock - 1) / elementsPerBlock * elementsPerBlock;
++    }
++
++    HYBM_AICORE_KERNEL uint16_t BatchRows(uint32_t i, uint32_t end, uint32_t pairs, Entry &k, Entry &v)
++    {
++        if (end - i < 2 || !k.remaining || !v.remaining) {
++            return 1;
+         }
+-        if (LoadGroup(group, ctx)) {
+-            return true;
++        uint64_t rowBytes = (AlignedElements(k.remaining) + AlignedElements(v.remaining)) * sizeof(T);
++        uint32_t limit = SLOT_BYTES / rowBytes;
++        if (limit < 2 || !k.SetStrides(LoadEntry(i + 1)) || !v.SetStrides(LoadEntry(i + pairs + 1))) {
++            return 1;
+         }
+-        return NextGroup(group, ctx);
++        uint16_t rows = 2;
++        while (rows < limit && rows < end - i && k.MatchesRow(LoadEntry(i + rows), rows) &&
++               v.MatchesRow(LoadEntry(i + pairs + rows), rows)) {
++            ++rows;
++        }
++        return rows;
+     }
+ 
+-    HYBM_AICORE_KERNEL bool NextGroup(uint32_t &group, GroupCtx &ctx)
++    HYBM_AICORE_KERNEL void CopyPair(Entry k, Entry v, uint16_t rows)
+     {
+-        while ((group += aivNum_) < half_) {
+-            if (LoadGroup(group, ctx)) {
+-                return true;
++        while (k.remaining || v.remaining) {
++            auto local = bindQueue_.AllocTensor<T>();
++            uint32_t capacity = local.GetSize();
++            uint32_t kCount = k.remaining < capacity ? k.remaining : capacity;
++            uint32_t vOffset = AlignedElements(kCount) * rows;
++            uint32_t vCount = v.remaining < capacity - vOffset ? v.remaining : capacity - vOffset;
++            bool packed = vOffset == kCount && kCount && vCount;
++            bool readTogether = packed && k.src + kCount * sizeof(T) == v.src;
++            bool writeTogether = packed && k.dst + kCount * sizeof(T) == v.dst;
++
++            if (kCount) {
++                CopyIn(local, k, rows, readTogether ? kCount + vCount : kCount);
++            }
++            if (vCount && !readTogether) {
++                CopyIn(local[vOffset], v, rows, vCount);
+             }
++            bindQueue_.EnQue(local);
++            local = bindQueue_.DeQue<T>();
++            if (kCount) {
++                CopyOut(local, k, rows, writeTogether ? kCount + vCount : kCount);
++            }
++            if (vCount && !writeTogether) {
++                CopyOut(local[vOffset], v, rows, vCount);
++            }
++            bindQueue_.FreeTensor(local);
++            k.Advance(kCount);
++            v.Advance(vCount);
+         }
+-        return false;
+     }
+ 
+-    HYBM_AICORE_KERNEL void CopyIn(const GroupCtx &ctx)
++    HYBM_AICORE_KERNEL void CopyIn(AscendC::LocalTensor<T> local, const Entry &entry, uint16_t rows, uint32_t count)
+     {
+-        AscendC::LocalTensor<T> local = bindQueue_.AllocTensor<T>();
+-        AscendC::DataCopyPadExtParams<T> padParams{};
+-        AscendC::GlobalTensor<T> kGm;
+-        kGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(ctx.kSrc), ctx.kBytes / static_cast<uint32_t>(sizeof(T)));
+-        AscendC::DataCopyExtParams kParams(1, ctx.kBytes, 0, 0, 0);
+-        AscendC::DataCopyPad(local, kGm, kParams, padParams);
+-        uint32_t kElems = ctx.kBytes / static_cast<uint32_t>(sizeof(T));
+-        AscendC::GlobalTensor<T> vGm;
+-        vGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(ctx.vSrc), ctx.vBytes / static_cast<uint32_t>(sizeof(T)));
+-        AscendC::DataCopyExtParams vParams(1, ctx.vBytes, 0, 0, 0);
+-        AscendC::DataCopyPad(local[kElems], vGm, vParams, padParams);
+-        bindQueue_.EnQue(local);
++        AscendC::GlobalTensor<T> input;
++        input.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(entry.src));
++        AscendC::DataCopyExtParams params(rows, count * sizeof(T), entry.srcGap, 0, 0);
++        AscendC::DataCopyPadExtParams<T> pad{};
++        AscendC::DataCopyPad(local, input, params, pad);
+     }
+ 
+-    HYBM_AICORE_KERNEL void CopyOut(const GroupCtx &ctx)
++    HYBM_AICORE_KERNEL void CopyOut(AscendC::LocalTensor<T> local, const Entry &entry, uint16_t rows, uint32_t count)
+     {
+-        AscendC::LocalTensor<T> local = bindQueue_.DeQue<T>();
+-        AscendC::GlobalTensor<T> kGm;
+-        kGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(ctx.kDst), ctx.kBytes / static_cast<uint32_t>(sizeof(T)));
+-        AscendC::DataCopyExtParams kParams(1, ctx.kBytes, 0, 0, 0);
+-        AscendC::DataCopyPad(kGm, local, kParams);
+-        uint32_t kElems = ctx.kBytes / static_cast<uint32_t>(sizeof(T));
+-        AscendC::GlobalTensor<T> vGm;
+-        vGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(ctx.vDst), ctx.vBytes / static_cast<uint32_t>(sizeof(T)));
+-        AscendC::DataCopyExtParams vParams(1, ctx.vBytes, 0, 0, 0);
+-        AscendC::DataCopyPad(vGm, local[kElems], vParams);
+-        bindQueue_.FreeTensor(local);
++        AscendC::GlobalTensor<T> output;
++        output.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(entry.dst));
++        AscendC::DataCopyExtParams params(rows, count * sizeof(T), 0, entry.dstGap, 0);
++        AscendC::DataCopyPad(output, local, params);
+     }
+ 
+ private:
+-    AscendC::TPipe *pipe_;
+-    AscendC::TQueBind<AscendC::TPosition::VECIN, AscendC::TPosition::VECOUT, 2> bindQueue_;
++    static constexpr uint32_t BUFFER_COUNT = 2;
++    static constexpr uint32_t SLOT_BYTES = UB_ONCE_SIZE / BUFFER_COUNT;
++    static constexpr uint32_t BLOCK_BYTES = 32;
++    static constexpr uint16_t MAX_DMA_ROWS = 4095;
++    static_assert(SLOT_BYTES / (2 * BLOCK_BYTES) <= MAX_DMA_ROWS, "K/V rows in one UB slot must fit one DMA batch");
++    AscendC::TQueBind<AscendC::TPosition::VECIN, AscendC::TPosition::VECOUT, BUFFER_COUNT> bindQueue_;
+     uint32_t aivIndex_;
+     uint32_t aivNum_;
+     uint32_t size_;
+-    uint32_t half_;
+     __gm__ uint64_t *inputs_;
+     __gm__ uint64_t *outputs_;
+     __gm__ uint32_t *lens_;
+diff --git a/src/hybm/csrc/mm/hybm_conn_based_segment.cpp b/src/hybm/csrc/mm/hybm_conn_based_segment.cpp
+index b982246bb0ec88b57e72bcaffae77da93f978b51..e517f8dd88e29eb3ec7024e6996236ee498ad339 100644
+--- a/src/hybm/csrc/mm/hybm_conn_based_segment.cpp
++++ b/src/hybm/csrc/mm/hybm_conn_based_segment.cpp
+@@ -428,8 +428,8 @@ void *HybmConnBasedSegment::AllocMemory(void *sliceAddr, uint64_t lvOffset, uint
+     uint64_t mmapOffset = options_.shmFd < 0 ? 0 : lvOffset;
+ 
+     // 0. Try to alloc DRAM with 1GB hugepage via mmap
+-    constexpr uint32_t MAP_HUGE_1GB = (30U << 26);
+-    mapped = mmap(sliceAddr, size, prot, mmapFlags | MAP_HUGETLB | MAP_HUGE_1GB, mmapFd, mmapOffset);
++    constexpr uint32_t MF_MAP_HUGE_1GB = (30U << 26);
++    mapped = mmap(sliceAddr, size, prot, mmapFlags | MAP_HUGETLB | MF_MAP_HUGE_1GB, mmapFd, mmapOffset);
+     if (mapped == sliceAddr) {
+         BM_LOG_INFO("Successfully allocated " << size << " bytes 1GB DRAM hugepage via mmap. addr:" << mapped);
+         allocMethod = MemAllocMethod::MMAP;
+diff --git a/src/hybm/csrc/mm/hybm_host_shm_segment.cpp b/src/hybm/csrc/mm/hybm_host_shm_segment.cpp
+index 4498246117337e339b6f70505438cc37e59a101c..f6cec9df1b2f7160196d89fa27b52c1bd9467022 100644
+--- a/src/hybm/csrc/mm/hybm_host_shm_segment.cpp
++++ b/src/hybm/csrc/mm/hybm_host_shm_segment.cpp
+@@ -24,6 +24,7 @@
+ #include <sstream>
+ #include <thread>
+ 
++#include "dl_hal_api.h"
+ #include "hybm_ex_info_transfer.h"
+ #include "hybm_logger.h"
+ #include "hybm_va_manager.h"
+@@ -143,6 +144,10 @@ Result HybmHostShmSegment::ReserveMemorySpace(void **address) noexcept
+         if (mapped == MAP_FAILED || (uint64_t)mapped != (uint64_t)startAddr) {
+             BM_LOG_ERROR("Failed to mmap size:" << totalSize << " addr:" << startAddr << " ret:" << mapped
+                                                 << " error: " << errno);
++            if (mapped != MAP_FAILED) {
++                (void)munmap(mapped, totalSize);
++            }
++            HybmVaManager::GetInstance().FreeReserveGva(gvaInfo.va[HVM_GVA]);
+             return BM_ERROR;
+         }
+     }
+@@ -154,7 +159,10 @@ Result HybmHostShmSegment::ReserveMemorySpace(void **address) noexcept
+     sliceCount_ = 0;
+     auto ret = MapLocalShm();
+     if (ret != BM_OK) {
+-        munmap(globalVirtualAddress_, totalVirtualSize_);
++        if (!options_.enable56BitsGva) {
++            (void)munmap(globalVirtualAddress_, totalVirtualSize_);
++        }
++        HybmVaManager::GetInstance().FreeReserveGva(gvaInfo.va[HVM_GVA]);
+         globalVirtualAddress_ = nullptr;
+         totalVirtualSize_ = 0;
+         localVirtualBase_ = nullptr;
+@@ -182,19 +190,14 @@ Result HybmHostShmSegment::AllocLocalMemory(uint64_t size, std::shared_ptr<MemSl
+     auto gva = reinterpret_cast<uint64_t>(globalVirtualAddress_ + options_.maxSize * options_.rankId + allocatedSize_);
+     slice = std::make_shared<MemSlice>(sliceCount_++, HYBM_MEM_TYPE_HOST, MEM_PT_TYPE_SVM, gva,
+                                        reinterpret_cast<uint64_t>(sliceAddr), size);
+-    slices_.emplace(slice->index_, slice);
+-    // onlyGva=true: this segment always records DVA as 0 and does no device-side DVA translation, so only
+-    // the GVA table is needed. Previously options_.rankId was passed (uint32_t implicitly converted to bool):
+-    // rankId == 0 degraded to writing all three tables, inserting a DVA row keyed 0 into allocatedMap_[HVM_DVA]
+-    // and polluting the range lookup.
+-    auto ret = HybmVaManager::GetInstance().AddVaInfo(
+-        {gva, 0, reinterpret_cast<uint64_t>(sliceAddr), size, HYBM_MEM_TYPE_HOST}, true);
++    void *registeredHva = nullptr;
++    auto ret = AddSliceMapping(gva, sliceAddr, size, false, registeredHva);
+     if (ret != BM_OK) {
+         BM_LOG_ERROR("AddVaInfo failed for slice(idx:" << slice->index_ << "), ret:" << ret);
+-        slices_.erase(slice->index_);
+         slice = nullptr;
+         return ret;
+     }
++    slices_.emplace(slice->index_, MemSliceStatus{slice, registeredHva});
+     allocatedSize_ += size;
+     BM_LOG_INFO("allocate slice(idx:" << slice->index_ << ", size:" << slice->size_ << " va:" << sliceAddr << ").");
+     return BM_OK;
+@@ -285,7 +288,8 @@ Result HybmHostShmSegment::Mmap() noexcept
+ 
+ Result HybmHostShmSegment::Unmap() noexcept
+ {
+-    for (auto gva : mappedGvaMem_) {
++    for (const auto &[gva, registeredHva] : mappedGvaMem_) {
++        UnregisterHost(registeredHva);
+         HybmVaManager::GetInstance().RemoveOneVaInfo(gva);
+     }
+     mappedGvaMem_.clear();
+@@ -321,6 +325,16 @@ bool HybmHostShmSegment::IsLocalRange(const void *begin, uint64_t size) const no
+ void HybmHostShmSegment::FreeMemory() noexcept
+ {
+     (void)Unmap();
++    for (const auto &[index, status] : slices_) {
++        if (status.handle != nullptr) {
++            UnregisterHost(status.handle);
++            HybmVaManager::GetInstance().RemoveOneVaInfo(status.slice->gva_);
++        }
++    }
++    slices_.clear();
++    exportMap_.clear();
++    imports_.clear();
++    importedSources_.clear();
+     if (localShmFd_ >= 0) {
+         close(localShmFd_);
+         localShmFd_ = -1;
+@@ -376,7 +390,12 @@ Result HybmHostShmSegment::ReleaseSliceMemory(const std::shared_ptr<MemSlice> &s
+     if (pos == slices_.end() || pos->second.slice != slice) {
+         return BM_INVALID_PARAM;
+     }
+-    HybmVaManager::GetInstance().RemoveOneVaInfo(slice->vAddress_, HVM_HVA);
++    if (pos->second.handle != nullptr) {
++        UnregisterHost(pos->second.handle);
++        HybmVaManager::GetInstance().RemoveOneVaInfo(slice->gva_);
++    } else if (slice->size_ != 0) {
++        HybmVaManager::GetInstance().RemoveOneVaInfo(slice->vAddress_, HVM_HVA);
++    }
+     slices_.erase(pos);
+     return BM_OK;
+ }
+@@ -613,16 +632,15 @@ Result HybmHostShmSegment::MapImportedShm(const ShmExportInfo &im) noexcept
+                                                          << " error:" << errno << " " << SafeStrError(errno));
+         return BM_ERROR;
+     }
+-    mappedGvaMem_.insert(remoteGva);
+-    auto ret = HybmVaManager::GetInstance().AddVaInfo(
+-        {remoteGva, 0, reinterpret_cast<uint64_t>(remoteLva), im.size, HYBM_MEM_TYPE_HOST}, false,
+-        AddressOwnership::Imported);
++    void *registeredHva = nullptr;
++    auto ret = AddSliceMapping(remoteGva, remoteLva, im.size, true, registeredHva);
+     BM_LOG_INFO("MapImportedShm: ret:" << ret << " rankId=" << im.rankId << " addr=" << remoteGva << " size=" << im.size
+                                        << " useHugetlbfs=" << im.useHugetlbfs << " fd=" << fd);
+     if (ret != BM_OK) {
+         BM_LOG_ERROR("AddVaInfo failed for rank " << rankId);
+         return ret;
+     }
++    mappedGvaMem_.emplace(remoteGva, registeredHva);
+     return BM_OK;
+ }
+ 
+@@ -630,17 +648,60 @@ Result HybmHostShmSegment::RemapRemoteAsReserved(uint32_t rankId) noexcept
+ {
+     auto gvaBase = reinterpret_cast<uint64_t>(globalVirtualAddress_) + options_.maxSize * rankId;
+     auto it = mappedGvaMem_.lower_bound(gvaBase);
+-    auto st = it;
+-    while (it != mappedGvaMem_.end() && *it < gvaBase + options_.maxSize) {
+-        HybmVaManager::GetInstance().RemoveOneVaInfo(*it);
+-        ++it;
++    while (it != mappedGvaMem_.end() && it->first < gvaBase + options_.maxSize) {
++        UnregisterHost(it->second);
++        HybmVaManager::GetInstance().RemoveOneVaInfo(it->first);
++        it = mappedGvaMem_.erase(it);
++    }
++    return BM_OK;
++}
++
++Result HybmHostShmSegment::AddSliceMapping(uint64_t gva, void *hva, uint64_t size, bool imported,
++                                           void *&registeredHva) noexcept
++{
++    void *dva = nullptr;
++    const bool needDeviceMapping = size != 0 && (options_.dataOpType & HYBM_DOP_TYPE_MTE) != 0U;
++    if (needDeviceMapping) {
++        auto ret = DlHalApi::HalHostRegister(hva, size, HOST_MEM_MAP_DEV, logicDeviceId_, &dva);
++        if (ret != BM_OK) {
++            BM_LOG_ERROR("HalHostRegister failed, device:" << logicDeviceId_ << " hva:" << hva << " size:" << size
++                                                           << " ret:" << ret);
++            return BM_ERROR;
++        }
++        if (dva == nullptr) {
++            BM_LOG_ERROR("HalHostRegister returned a null device address for hva:" << hva);
++            UnregisterHost(hva);
++            return BM_ERROR;
++        }
+     }
+-    if (st != it) {
+-        mappedGvaMem_.erase(st, it);
++
++    auto ret = HybmVaManager::GetInstance().AddVaInfo(
++        {gva, reinterpret_cast<uint64_t>(dva), reinterpret_cast<uint64_t>(hva), size, HYBM_MEM_TYPE_HOST},
++        !imported && dva == nullptr, imported ? AddressOwnership::Imported : AddressOwnership::Local);
++
++    if (ret != BM_OK) {
++        if (needDeviceMapping) {
++            UnregisterHost(hva);
++        }
++        return ret;
+     }
++
++    registeredHva = dva == nullptr ? nullptr : hva;
+     return BM_OK;
+ }
+ 
++void HybmHostShmSegment::UnregisterHost(void *hva) noexcept
++{
++    if (hva == nullptr) {
++        return;
++    }
++
++    auto ret = DlHalApi::HalHostUnregisterEx(hva, logicDeviceId_, HOST_MEM_MAP_DEV);
++    if (ret != 0) {
++        BM_LOG_ERROR("HalHostUnregisterEx failed, device:" << logicDeviceId_ << " hva:" << hva << " ret:" << ret);
++    }
++}
++
+ void HybmHostShmSegment::CloseImportedShmFds() noexcept
+ {
+     for (auto &item : importedShmFds_) {
+diff --git a/src/hybm/csrc/mm/hybm_host_shm_segment.h b/src/hybm/csrc/mm/hybm_host_shm_segment.h
+index 534c2baf03576b753f48eae3360759eb426a5b9b..16db8695a9873205facbd4fe3e2824fbb50cba90 100644
+--- a/src/hybm/csrc/mm/hybm_host_shm_segment.h
++++ b/src/hybm/csrc/mm/hybm_host_shm_segment.h
+@@ -13,7 +13,6 @@
+ #define MF_HYBRID_HYBM_HOST_SHM_SEGMENT_H
+ 
+ #include <map>
+-#include <set>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -87,6 +86,8 @@ private:
+     Result MapLocalShm() noexcept;
+     bool TryMapLocalMemfdHuge() noexcept;
+     Result MapImportedShm(const ShmExportInfo &im) noexcept;
++    Result AddSliceMapping(uint64_t gva, void *hva, uint64_t size, bool imported, void *&registeredHva) noexcept;
++    void UnregisterHost(void *hva) noexcept;
+     Result RemapRemoteAsReserved(uint32_t rankId) noexcept;
+     void CloseImportedShmFds() noexcept;
+     bool TryHugetlbfsAvailable() noexcept;
+@@ -103,7 +104,7 @@ private:
+     std::map<uint32_t, MemSliceStatus> slices_;
+     std::map<uint32_t, std::string> exportMap_;
+     std::vector<ShmExportInfo> imports_;
+-    std::set<uint64_t> mappedGvaMem_;
++    std::map<uint64_t, void *> mappedGvaMem_; // GVA -> HVA registered with HAL, or nullptr
+     std::unordered_map<uint32_t, int> importedShmFds_;
+     std::unordered_map<uint32_t, ImportedShmSource> importedSources_;
+     int localShmFd_{-1};
+diff --git a/src/smem/python/memfabric_hybrid/memfabric_hybrid/_acc_offload_build.py b/src/smem/python/memfabric_hybrid/memfabric_hybrid/_acc_offload_build.py
+index fa382ac71c86525714b56fc107966a5bf3e32c65..a2c93bc7a565303d59d1f871a2e7cbf0aff90a3f 100644
+--- a/src/smem/python/memfabric_hybrid/memfabric_hybrid/_acc_offload_build.py
++++ b/src/smem/python/memfabric_hybrid/memfabric_hybrid/_acc_offload_build.py
+@@ -11,7 +11,8 @@
+ """acc_offload extend library (libmf_hybm_accoffload.so) build entry.
+ 
+ Compiles the AscendC kernel + torch_npu launch adapter shipped inside the NPU
+-wheel into a loadable extend library. Invoked via ``mfcli kernel install``;
++wheel into a loadable extend library for A2, A3 or A5.
++Invoked via ``mfcli kernel install``;
+ the environment must provide CANN (ASCEND_HOME_PATH), torch and torch_npu.
+ """
+ 
+@@ -45,6 +46,7 @@ _STDERR_TRUNC = 4096
+ _LOCK_TIMEOUT_SEC = _BUILD_TIMEOUT_SEC + 60
+ 
+ _SOC_CONFIG = {
++    "A2": {"soc_version": "Ascend910B3", "abi_macro": "ACC_SOC_VERSION_A2"},
+     "A5": {"soc_version": "ascend950pr_9599", "abi_macro": "ACC_SOC_VERSION_A5"},
+     "A3": {"soc_version": "ascend910_9382", "abi_macro": "ACC_SOC_VERSION_A3"},
+ }
+@@ -188,11 +190,13 @@ def _install_one(src_path, install_dir):
+ 
+ def _build_kernel(tmp_dir, src_dir, soc_version, ascend_home, deadline):
+     build_dir = os.path.join(tmp_dir, "kernel_build")
++    # CANN 9.0's object glob skips hidden source paths such as .venv.
++    kernel_src = shutil.copytree(os.path.join(src_dir, _KERNEL_SRC_DIR), os.path.join(tmp_dir, "operators"))
+     _run_cmd(
+         [
+             "cmake",
+             "-S",
+-            os.path.join(src_dir, _KERNEL_SRC_DIR),
++            kernel_src,
+             "-B",
+             build_dir,
+             "-DSOC_VERSION=" + soc_version,
+@@ -366,8 +370,8 @@ def ensure_acc_offload_ext(soc_key, install_dir=None, force=False):
+         _log("WARN", "ASCEND_HOME_PATH=%s is not a valid directory, skip extend build." % ascend_home)
+         return None
+ 
+-    if soc_key not in ("A3", "A5"):
+-        _log("INFO", "acc_offload kernel only supports A3/A5 (detected %s), skipped." % soc_key)
++    if soc_key not in _SOC_CONFIG:
++        _log("INFO", "acc_offload launch supports A2/A3/A5 (detected %s), skipped." % soc_key)
+         return None
+ 
+     torch_env = _torch_env()
